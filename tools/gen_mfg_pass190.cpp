@@ -314,7 +314,9 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
                             const float3 kLum = float3(0.299f, 0.587f, 0.114f);
                             float3 ca = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
                             float3 cb = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                            cIsOcc = (abs(dot(kLum, ca - cb)) < 0.08f);
+                            float lA = dot(kLum, ca);
+                            float lB = dot(kLum, cb);
+                            cIsOcc = (abs(lA - lB) < 0.08f * max(1.0f, max(lA, lB)));
                         }
                         vBg = cIsOcc ? vOther : vC;
                     }
@@ -915,7 +917,9 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             const float3 kLum = float3(0.299f, 0.587f, 0.114f);
             float3 ca = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
             float3 cb = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            cIsOcc = (abs(dot(kLum, ca - cb)) < 0.08f);
+            float lA = dot(kLum, ca);
+            float lB = dot(kLum, cb);
+            cIsOcc = (abs(lA - lB) < 0.08f * max(1.0f, max(lA, lB)));
         }
         vBg = cIsOcc ? vOther : vC;
     }

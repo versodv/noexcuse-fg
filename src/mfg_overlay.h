@@ -50,6 +50,14 @@ public:
         return m_featureEnabled.load(std::memory_order_acquire);
     }
 
+    void setMenuVk(uint8_t vk) {
+        if (vk != 0) m_menuVk.store(vk, std::memory_order_release);
+    }
+
+    uint8_t getMenuVk() const {
+        return m_menuVk.load(std::memory_order_acquire);
+    }
+
     void setBlocking(bool open, uint8_t closeVk = 0) {
         const bool eff = open && m_featureEnabled.load(std::memory_order_acquire);
         const bool prev = m_blocking.exchange(eff, std::memory_order_acq_rel);
@@ -102,6 +110,7 @@ private:
     std::mutex            m_attachMtx;
     std::atomic<bool>     m_featureEnabled{true};
     std::atomic<bool>     m_blocking{false};
+    std::atomic<uint8_t>  m_menuVk{VK_HOME};
     std::atomic<uint8_t>  m_graceVk{0};
     std::atomic<uint64_t> m_graceUntilTick{0};
     std::atomic<uint64_t> m_swallowedVk[4]{{0}, {0}, {0}, {0}};
@@ -240,11 +249,12 @@ private:
         if (!featureOn) return callOrig();
 
         const bool blocking = m_blocking.load(std::memory_order_acquire);
+        const uint8_t menuVk = m_menuVk.load(std::memory_order_relaxed);
 
-        // Always swallow VK_HOME so opening/closing NoExcuse never triggers an in-game Home binding.
+        // Always swallow the configured menu toggle key (default VK_HOME) so opening/closing NoExcuse never triggers an in-game binding.
         if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
             const uint8_t vk = (uint8_t)(wParam & 0xFFu);
-            if (vk == VK_HOME) return 0;
+            if (vk == menuVk) return 0;
         }
 
         // Fast pass-through path when menu is closed: only drain any orphan arrow key-ups.
@@ -282,7 +292,7 @@ private:
                         if (raw->header.dwType == RIM_TYPEKEYBOARD) {
                             const uint8_t vk = (uint8_t)(raw->data.keyboard.VKey & 0xFFu);
                             const bool isBreak = (raw->data.keyboard.Flags & RI_KEY_BREAK) != 0;
-                            if (vk == VK_HOME) return callDef();
+                            if (vk == menuVk) return callDef();
                             if (isArrowVk(vk)) {
                                 if (!isBreak) {
                                     if (isInCloseGrace(vk)) {
@@ -331,7 +341,7 @@ private:
                         const bool isBreak = (raw->data.keyboard.Flags & RI_KEY_BREAK) != 0;
                         const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
                         if (isSystemPassthroughVk(vk, altDown)) return callOrig();
-                        if (vk == VK_HOME) return callDef();
+                        if (vk == menuVk) return callDef();
                         if (isArrowVk(vk)) {
                             if (!isBreak) {
                                 setVkBit(m_swallowedRawVk, vk);
@@ -398,6 +408,99 @@ struct OverlayCB {
     uint32_t textPacked[240];  // 60 x uint4 = 960 bytes (12 rows x 80 chars, total CB = 1008 B <= 1024 B)
 };
 
+static inline uint8_t parseHotkeyName(const char* raw, uint8_t defaultVk, char* outLabel, size_t labelSz, bool allowDisable = false) {
+    auto setLbl = [&](const char* s) {
+        if (outLabel && labelSz > 0) snprintf(outLabel, labelSz, "%s", s ? s : "");
+    };
+    auto labelFromVk = [&](uint8_t vk) {
+        switch (vk) {
+            case VK_HOME:     setLbl("HOME");  return;
+            case VK_INSERT:   setLbl("INS");   return;
+            case VK_END:      setLbl("END");   return;
+            case VK_DELETE:   setLbl("DEL");   return;
+            case VK_PRIOR:    setLbl("PGUP");  return;
+            case VK_NEXT:     setLbl("PGDN");  return;
+            case VK_SCROLL:   setLbl("SCRLK"); return;
+            case VK_PAUSE:    setLbl("PAUSE"); return;
+            case VK_OEM_3:    setLbl("TILDE"); return;
+            case VK_TAB:      setLbl("TAB");   return;
+            case VK_CAPITAL:  setLbl("CAPS");  return;
+            case VK_MULTIPLY: setLbl("NUMMUL"); return;
+            case VK_ADD:      setLbl("NUM+");  return;
+            case VK_SUBTRACT: setLbl("NUM-");  return;
+            case VK_DIVIDE:   setLbl("NUM/");  return;
+            case VK_DECIMAL:  setLbl("NUM.");  return;
+            case 0:           setLbl("OFF");   return;
+            default: break;
+        }
+        if (vk >= VK_F1 && vk <= VK_F12) {
+            char fb[8]; snprintf(fb, sizeof(fb), "F%u", (unsigned)(vk - VK_F1 + 1)); setLbl(fb); return;
+        }
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+            char nb[8]; snprintf(nb, sizeof(nb), "NUM%u", (unsigned)(vk - VK_NUMPAD0)); setLbl(nb); return;
+        }
+        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+            char cb[4] = { (char)vk, '\0' }; setLbl(cb); return;
+        }
+        char hb[8]; snprintf(hb, sizeof(hb), "0x%02X", (unsigned)vk); setLbl(hb);
+    };
+
+    if (!raw) { labelFromVk(defaultVk); return defaultVk; }
+    while (*raw == ' ' || *raw == '\t') raw++;
+    char buf[32] = {};
+    size_t n = 0;
+    while (raw[n] && raw[n] != ' ' && raw[n] != '\t' && raw[n] != '\r' && raw[n] != '\n' && raw[n] != ';' && n + 1 < sizeof(buf)) {
+        char c = raw[n];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        buf[n++] = c;
+    }
+    buf[n] = '\0';
+    if (n == 0) { labelFromVk(defaultVk); return defaultVk; }
+
+    if (allowDisable && (strcmp(buf, "NONE") == 0 || strcmp(buf, "OFF") == 0 || strcmp(buf, "0") == 0)) {
+        setLbl("OFF");
+        return 0;
+    }
+
+    uint8_t vk = 0;
+    if      (strcmp(buf, "HOME") == 0)                                     vk = VK_HOME;
+    else if (strcmp(buf, "INSERT") == 0 || strcmp(buf, "INS") == 0)        vk = VK_INSERT;
+    else if (strcmp(buf, "END") == 0)                                      vk = VK_END;
+    else if (strcmp(buf, "DELETE") == 0 || strcmp(buf, "DEL") == 0)        vk = VK_DELETE;
+    else if (strcmp(buf, "PAGEUP") == 0 || strcmp(buf, "PGUP") == 0 || strcmp(buf, "PRIOR") == 0) vk = VK_PRIOR;
+    else if (strcmp(buf, "PAGEDOWN") == 0 || strcmp(buf, "PGDN") == 0 || strcmp(buf, "NEXT") == 0) vk = VK_NEXT;
+    else if (strcmp(buf, "SCROLLLOCK") == 0 || strcmp(buf, "SCRLK") == 0 || strcmp(buf, "SCROLL") == 0) vk = VK_SCROLL;
+    else if (strcmp(buf, "PAUSE") == 0 || strcmp(buf, "BREAK") == 0)       vk = VK_PAUSE;
+    else if (strcmp(buf, "TILDE") == 0 || strcmp(buf, "GRAVE") == 0 || strcmp(buf, "OEM3") == 0 || strcmp(buf, "`") == 0 || strcmp(buf, "~") == 0) vk = VK_OEM_3;
+    else if (strcmp(buf, "TAB") == 0)                                      vk = VK_TAB;
+    else if (strcmp(buf, "CAPSLOCK") == 0 || strcmp(buf, "CAPS") == 0)     vk = VK_CAPITAL;
+    else if (strcmp(buf, "MULTIPLY") == 0 || strcmp(buf, "NUM*") == 0 || strcmp(buf, "NUMMUL") == 0) vk = VK_MULTIPLY;
+    else if (strcmp(buf, "ADD") == 0 || strcmp(buf, "NUM+") == 0 || strcmp(buf, "NUMADD") == 0)      vk = VK_ADD;
+    else if (strcmp(buf, "SUBTRACT") == 0 || strcmp(buf, "NUM-") == 0 || strcmp(buf, "NUMSUB") == 0) vk = VK_SUBTRACT;
+    else if (strcmp(buf, "DIVIDE") == 0 || strcmp(buf, "NUM/") == 0 || strcmp(buf, "NUMDIV") == 0)   vk = VK_DIVIDE;
+    else if (strcmp(buf, "DECIMAL") == 0 || strcmp(buf, "NUM.") == 0)                                vk = VK_DECIMAL;
+    else if (buf[0] == 'F' && buf[1] >= '1' && buf[1] <= '9') {
+        int fn = atoi(buf + 1);
+        if (fn >= 1 && fn <= 12) vk = (uint8_t)(VK_F1 + fn - 1);
+    } else if ((strncmp(buf, "NUMPAD", 6) == 0 && buf[6] >= '0' && buf[6] <= '9' && buf[7] == '\0')) {
+        vk = (uint8_t)(VK_NUMPAD0 + (buf[6] - '0'));
+    } else if ((strncmp(buf, "NUM", 3) == 0 && buf[3] >= '0' && buf[3] <= '9' && buf[4] == '\0')) {
+        vk = (uint8_t)(VK_NUMPAD0 + (buf[3] - '0'));
+    } else if (n == 1 && ((buf[0] >= 'A' && buf[0] <= 'Z') || (buf[0] >= '0' && buf[0] <= '9'))) {
+        vk = (uint8_t)buf[0];
+    } else {
+        char* endp = nullptr;
+        unsigned long parsed = strtoul(buf, &endp, 0);
+        if (endp && *endp == '\0' && parsed >= 1UL && parsed <= 254UL) {
+            vk = (uint8_t)parsed;
+        }
+    }
+
+    if (vk == 0) vk = defaultVk;
+    labelFromVk(vk);
+    return vk;
+}
+
 class OverlayRenderer {
 public:
     bool m_menuOpen = false;
@@ -410,12 +513,33 @@ public:
     int  m_typingVal = 0;
     int  m_typingDigits = 0;
 
+    // Configurable hotkeys (MenuKey default: Home, FpsCounterKey default: PageUp)
+    uint8_t m_menuVk = VK_HOME;
+    char    m_menuKeyLabel[12] = "HOME";
+    uint8_t m_fpsCounterVk = VK_PRIOR;
+    char    m_fpsKeyLabel[12] = "PGUP";
+
     // Hotkey edge-trigger state
-    bool m_prevHome = false, m_prevLeft = false, m_prevRight = false, m_prevUp = false, m_prevDown = false;
-    bool m_prevSpace = false, m_prevEnter = false, m_prevBksp = false, m_prevLButton = false;
+    bool m_prevHome = false, m_prevFpsKey = false, m_prevLeft = false, m_prevRight = false, m_prevUp = false, m_prevDown = false;
+    bool m_prevEnter = false, m_prevBksp = false, m_prevLButton = false;
     bool m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
     bool m_prevDigit[10] = {};
     bool m_benchRecVisual = false;
+
+    void setMenuHotkey(const char* keyName) {
+        m_menuVk = parseHotkeyName(keyName, VK_HOME, m_menuKeyLabel, sizeof(m_menuKeyLabel), false);
+        OverlayInputBlocker::instance().setMenuVk(m_menuVk);
+    }
+
+    void setFpsCounterHotkey(const char* keyName, bool startVisible = false) {
+        m_fpsCounterVk = parseHotkeyName(keyName, VK_PRIOR, m_fpsKeyLabel, sizeof(m_fpsKeyLabel), true);
+        if (startVisible) m_compactBadge = true;
+    }
+
+    uint8_t getMenuVk() const { return m_menuVk; }
+    const char* getMenuKeyLabel() const { return m_menuKeyLabel; }
+    uint8_t getFpsCounterVk() const { return m_fpsCounterVk; }
+    const char* getFpsKeyLabel() const { return m_fpsKeyLabel; }
 
     void setInputBlockEnabled(bool en) {
         OverlayInputBlocker::instance().setEnabled(en);
@@ -528,7 +652,6 @@ public:
             m_prevRight = (GetAsyncKeyState(VK_RIGHT)  & 0x8000) != 0;
             m_prevUp    = (GetAsyncKeyState(VK_UP)     & 0x8000) != 0;
             m_prevDown  = (GetAsyncKeyState(VK_DOWN)   & 0x8000) != 0;
-            m_prevSpace = (GetAsyncKeyState(VK_SPACE)  & 0x8000) != 0;
             m_prevEnter = (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
             m_prevBksp  = (GetAsyncKeyState(VK_BACK)   & 0x8000) != 0;
             m_prevLButton = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -541,11 +664,11 @@ public:
         bool changed = false;
         bool menuJustOpened = false;
 
-        if (rising(VK_HOME, m_prevHome)) {
+        if (rising(m_menuVk, m_prevHome)) {
             if (m_menuOpen) {
                 commitTyping(changed);
                 m_menuOpen = false;
-                OverlayInputBlocker::instance().setBlocking(false, VK_HOME);
+                OverlayInputBlocker::instance().setBlocking(false, m_menuVk);
             } else {
                 m_menuOpen = true;
                 syncMenuKeys();
@@ -553,20 +676,22 @@ public:
                 OverlayInputBlocker::instance().setBlocking(true);
             }
         }
-        if (rising(VK_F7, m_prevF7)) {
+        if (m_menuVk != VK_F7 && m_fpsCounterVk != VK_F7 && rising(VK_F7, m_prevF7)) {
             if (outToggleBench) *outToggleBench = true;
             m_toastUntilTick = GetTickCount64() + 2800ULL;
         }
-        if (rising(VK_F8, m_prevF8)) {
+        const bool trigFpsKey = (m_fpsCounterVk != 0 && m_fpsCounterVk != m_menuVk) && rising(m_fpsCounterVk, m_prevFpsKey);
+        const bool trigF8     = (m_menuVk != VK_F8 && m_fpsCounterVk != VK_F8) && rising(VK_F8, m_prevF8);
+        if (trigFpsKey || trigF8) {
             m_compactBadge = !m_compactBadge;
         }
 
         // Global quick-switch hotkeys (work even with menu closed, showing 2.8s toast)
         // F12=DFG, F9=2X, F10=3X, F11=4X, Shift+F10=5X, Shift+F11=6X
-        const bool trigF12 = rising(VK_F12, m_prevF12);
-        const bool trigF9  = rising(VK_F9,  m_prevF9);
-        const bool trigF10 = rising(VK_F10, m_prevF10);
-        const bool trigF11 = rising(VK_F11, m_prevF11);
+        const bool trigF12 = (m_menuVk != VK_F12 && m_fpsCounterVk != VK_F12) && rising(VK_F12, m_prevF12);
+        const bool trigF9  = (m_menuVk != VK_F9  && m_fpsCounterVk != VK_F9)  && rising(VK_F9,  m_prevF9);
+        const bool trigF10 = (m_menuVk != VK_F10 && m_fpsCounterVk != VK_F10) && rising(VK_F10, m_prevF10);
+        const bool trigF11 = (m_menuVk != VK_F11 && m_fpsCounterVk != VK_F11) && rising(VK_F11, m_prevF11);
         const bool needShift = trigF10 || trigF11 || (m_menuOpen && !menuJustOpened);
         const bool shiftHeld = needShift && ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
 
@@ -595,7 +720,6 @@ public:
 
             bool trigLeft   = rising(VK_LEFT,    m_prevLeft);
             bool trigRight  = rising(VK_RIGHT,   m_prevRight);
-            bool trigSpace  = rising(VK_SPACE,   m_prevSpace);
             bool trigEnter  = rising(VK_RETURN,  m_prevEnter);
             bool trigBksp   = rising(VK_BACK,    m_prevBksp);
             bool trigLClick = rising(VK_LBUTTON, m_prevLButton);
@@ -682,7 +806,7 @@ public:
                 else if (pressedDigit == 6) { cfg.selectedMode = 6; changed = true; }
             } else if (m_selectedRow == 1) {
                 // Row 1: VRR CAP ([X] AUTO -> [ ] OFF (UNCAPPED) -> [ ] MAN <Hz>)
-                if (trigSpace || (trigEnter && !m_isTyping)) {
+                if (trigEnter && !m_isTyping) {
                     if (cfg.vrrMode == VRR_AUTO)        cfg.vrrMode = VRR_OFF;
                     else if (cfg.vrrMode == VRR_OFF)    cfg.vrrMode = VRR_MANUAL;
                     else                                cfg.vrrMode = VRR_AUTO;
@@ -726,7 +850,7 @@ public:
                 }
             } else if (m_selectedRow == 2) {
                 // Row 2: DFG TARGET ([X] AUTO FILL VRR vs [ ] TGT <FPS>)
-                if (trigSpace || (trigEnter && !m_isTyping)) {
+                if (trigEnter && !m_isTyping) {
                     cfg.dfgAuto = !cfg.dfgAuto;
                     m_isTyping = false; m_typingVal = 0; m_typingDigits = 0;
                     changed = true;
@@ -770,7 +894,7 @@ public:
                                  : ((cfg.rdna2Int8 == 2) ? 0 : -1);
                 if (trigLeft) {
                     applyRdna2Opt((curOpt < 0) ? 0 : (curOpt + 2) % 3);
-                } else if (trigRight || trigEnter || trigSpace) {
+                } else if (trigRight || trigEnter) {
                     applyRdna2Opt((curOpt < 0) ? 0 : (curOpt + 1) % 3);
                 } else if (pressedDigit == 1) {
                     applyRdna2Opt(0);
@@ -781,7 +905,7 @@ public:
                 }
             } else if (m_selectedRow == (isRdna2 ? 4 : 3)) {
                 // COLLECT LOG [ENTER] (no-op when Telemetry=0)
-                if (telemetryEnabled && (trigEnter || trigSpace)) {
+                if (telemetryEnabled && trigEnter) {
                     if (outCollectLog) *outCollectLog = true;
                 }
             }
@@ -845,7 +969,11 @@ public:
         const bool showLogToast     = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 2 || m_logFeedResult == 3);
         const bool showLiveProfToast = !showLogToast && isRdna2 && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
-        const UINT pw = compact ? ((showLogToast || showLiveProfToast) ? 448u : 368u) : OVERLAY_MAX_W;
+        const UINT pw = compact
+            ? ((showLogToast || showLiveProfToast) ? 448u
+              : (benchRec ? 416u
+              : (fgActive ? ((cfg.selectedMode == MODE_DFG) ? 448u : 400u) : 368u)))
+            : OVERLAY_MAX_W;
         const UINT ph = compact ? 32u : (isRdna2 ? 306u : 280u);
 
         const uint32_t rdna2Opt = isRdna2
@@ -876,6 +1004,11 @@ public:
 
         char line[96];
         if (compact) {
+            char msBuf[16];
+            if (mlfgGpuMs >= 10.0f)      snprintf(msBuf, sizeof(msBuf), "%.1fms", mlfgGpuMs);
+            else if (mlfgGpuMs > 0.05f)  snprintf(msBuf, sizeof(msBuf), "%.2fms", mlfgGpuMs);
+            else                         snprintf(msBuf, sizeof(msBuf), "--ms");
+
             if (showLogToast) {
                 if (m_logFeedResult == 2) {
                     snprintf(line, sizeof(line), "LOG SAVED: %.24s", m_logFeedFolder[0] ? m_logFeedFolder : "GAME DIR");
@@ -887,19 +1020,18 @@ public:
             } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
-                    snprintf(line, sizeof(line), "REC %02d:%02d | %dX %3.0f->%3.0f", sec / 60, sec % 60, activeMult, baseFps, outFps);
+                    snprintf(line, sizeof(line), "REC %02d:%02d | %dX %3.0f->%3.0f | %s", sec / 60, sec % 60, activeMult, baseFps, outFps, msBuf);
                 } else {
                     snprintf(line, sizeof(line), "REC %02d:%02d | OFF %3.0f FPS", sec / 60, sec % 60, baseFps);
                 }
             } else if (fgActive) {
                 if (cfg.selectedMode == MODE_DFG) {
-                    snprintf(line, sizeof(line), "NOEXCUSE DFG(%dX) | %3.0f->%3.0f", activeMult, baseFps, outFps);
+                    snprintf(line, sizeof(line), "DFG %dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
                 } else {
-                    snprintf(line, sizeof(line), "NOEXCUSE %dX | %3.0f->%3.0f FPS", activeMult, baseFps, outFps);
+                    snprintf(line, sizeof(line), "%dX | %3.0f->%3.0f FPS | MLFG %s", activeMult, baseFps, outFps, msBuf);
                 }
             } else {
-                if (cfg.selectedMode == MODE_DFG) snprintf(line, sizeof(line), "NOEXCUSE DFG(%dX) | OFF %3.0f", activeMult, baseFps);
-                else snprintf(line, sizeof(line), "NOEXCUSE %dX | OFF %3.0f FPS", activeMult, baseFps);
+                snprintf(line, sizeof(line), "FG OFF | %3.0f FPS | MLFG --ms", baseFps);
             }
             writeRow(cb, 0, line);
         } else {
@@ -1003,15 +1135,18 @@ public:
             if (isRdna2 && m_selectedRow == 3) {
                 writeRow(cb, 8u + rOff, "[L/R/1-3] RDNA2 LIVE: [100%] BALANCED  [75%] FAST  [50%] MAX");
             } else {
-                writeRow(cb, 8u + rOff, "[UP/DN] ROW  [SPACE] AUTO/OFF/MAN  [L/R] ADJUST");
+                writeRow(cb, 8u + rOff, "[UP/DN] ROW  [ENTER] SELECT/TOGGLE  [L/R] ADJUST");
             }
-            writeRow(cb, 9u + rOff, "[1-6] MODE   [F7] BENCH REC/CSV   [SHIFT] STEP");
+            snprintf(line, sizeof(line), "[1-6] MODE  [%s] FPS HUD  [F7] BENCH  [SHIFT] STEP", m_fpsKeyLabel);
+            writeRow(cb, 9u + rOff, line);
             {
                 char bot[96];
                 memset(bot, ' ', 80);
                 bot[80] = '\0';
-                const char* leftTxt = "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [HOME]HIDE";
-                memcpy(bot, leftTxt, strlen(leftTxt));
+                char leftTxt[64];
+                snprintf(leftTxt, sizeof(leftTxt), "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [%s]HIDE", m_menuKeyLabel);
+                size_t llen = std::min<size_t>(strlen(leftTxt), 49u);
+                memcpy(bot, leftTxt, llen);
                 char rightBuf[32];
                 if (showLogToast) {
                     if (m_logFeedResult == 2) {

@@ -45,13 +45,13 @@ RDNA 3 ve RDNA 4 kartlarda varsayılan **`NATIVE`** donanım modu kullanılır *
 
 | Tuş | İşlev |
 | :--- | :--- |
-| **`Home`** | Dynamic MFG menüsünü aç / kapat (`DFG / 2X / 3X / 4X / 5X / 6X`, VRR Cap & DFG Target) |
-| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET` / sağ alt `COLLECT LOG` / sağ üst `NATIVE · QUALITY · BALANCED · FAST` profil butonu) |
-| **`←` / `→`** | Mod değiştir (`DFG / 2X–6X`), RDNA 2 profilini **canlı** değiştir (`NATIVE / QUALITY / BALANCED / FAST`) veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
-| **`Space` / `Enter` / Sol Tık** | **`VRR CAP`** (`AUTO → OFF → MANUEL`), **`DFG TARGET`** (`AUTO ↔ MANUEL`), **`COLLECT LOG [ENTER]`** veya sağ üst profil butonunda: `FAST` üzerindeyken `Enter/Space` ile **`75% ↔ 50%`** canlı geçiş, fare sol tık ile tüm profillerde yeniden başlatmasız canlı döngü |
+| **`Home`** *(INI'den `MenuKey` ile değişebilir)* | Dynamic MFG menüsünü aç / kapat (`DFG / 2X–6X`, VRR Cap, DFG Target, RDNA 2 `RES`) |
+| **`↑` / `↓`** | Menü satırı seç (`MODE` / `VRR CAP` / `DFG TARGET` / RDNA 2 `RES` / sağ alt `COLLECT LOG`) |
+| **`←` / `→`** | Mod değiştir (`DFG / 2X–6X`), RDNA 2 `RES` (`100% / 75% / 50%`) **canlı** değiştir veya manuel Hz / hedef FPS ayarla (`Shift` ile hızlı/ince adım) |
+| **`Enter` / Sol Tık** | **`VRR CAP`** (`AUTO → OFF → MANUEL`), **`DFG TARGET`** (`AUTO ↔ MANUEL`), RDNA 2 `RES` veya **`COLLECT LOG [ENTER]`** seç (`Space` oyuna bırakılmıştır) |
 | **`1–6` / `0–9` / `Backspace`** | `MODE` satırında `1–6` ile anında `DFG / 2×–6×` seç veya manuel Hz (`30–600`) / DFG hedef FPS (`40–600`) yaz |
 | **`F12` / `F9–F11` / `Shift+F10–F11`** | Doğrudan hızlı geçiş: **`F12`**=`DFG`, **`F9`**=`2×`, **`F10`**=`3×`, **`F11`**=`4×`, **`Shift+F10`**=`5×`, **`Shift+F11`**=`6×` (`rdna3_mlfg.ini`'ye kaydedilir) |
-| **`F8`** | Küçük durum rozetini aç / kapat |
+| **`PageUp` / `F8`** | Ekranda sürekli kalan tek satırlık FPS + `MLFG MS` sayacını aç / kapat (`Çarpan | Base->Out FPS | MLFG ms`; `FpsCounterKey` / `FpsCounter=1`) |
 | **`F7`** | Canlı çoklu-mod benchmark kaydını başlat / durdur (`rdna_mlfg_bench_<tarih>.csv` ve `_report.txt` dosyalarını hem oyun `.exe` klasörüne hem de `%LOCALAPPDATA%\RDNA3-MLFG\` altına kaydeder) |
 
 ### Overlay Mod Renkleri (`[Home]`)

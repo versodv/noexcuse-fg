@@ -253,6 +253,7 @@ static bool g_cfgForceRdna2       = false;
 static int  g_cfgRdna2Int8        = 3; // 0=NATIVE(FP16), 1=QUALITY(INT8-DYN), 2=BALANCED(INT8-HYBRID), 3=FAST(Scaled+INT8, default on RDNA 2)
 static int  g_cfgNeuralScale      = 0; // 0=auto (75% @ <=1440p / 50% @ 4K for FAST), or explicit 75 / 50 override
 static bool g_cfgForceSync        = false;
+static int  g_cfgDisableHudless   = 0; // 0=Auto black-HUDLess guard, 1=Force disable HUDLess, 2=Force keep HUDLess
 static bool g_cfgAllowAbove4K     = false;
 static bool g_cfgEnablePacingStats = false;
 static bool g_cfgDebugPacingLines  = false;
@@ -522,6 +523,17 @@ static void ensureLoaded() {
             if (g_cfgNeuralScale != 50 && g_cfgNeuralScale != 75 && g_cfgNeuralScale != 100) g_cfgNeuralScale = 0;
         }
         g_cfgForceSync         = readBoolEnvOrIni("MLFG_FORCE_SYNC",    iniPath.c_str(), "ForceSyncPacing",   false);
+        {
+            char hbuf[32] = {};
+            int hmode = 0; // 0=Auto
+            if (GetEnvironmentVariableA("MLFG_DISABLE_HUDLESS", hbuf, sizeof(hbuf)) > 0 ||
+                GetPrivateProfileStringA("Settings", "DisableHudless", "", hbuf, sizeof(hbuf), iniPath.c_str()) > 0) {
+                if (_stricmp(hbuf, "1") == 0 || _stricmp(hbuf, "true") == 0 || _stricmp(hbuf, "on") == 0 || _stricmp(hbuf, "force") == 0) hmode = 1;
+                else if (_stricmp(hbuf, "2") == 0 || _stricmp(hbuf, "off") == 0 || _stricmp(hbuf, "never") == 0 || _stricmp(hbuf, "keep") == 0) hmode = 2;
+                else hmode = 0;
+            }
+            g_cfgDisableHudless = hmode;
+        }
         g_cfgAllowAbove4K      = readBoolEnvOrIni("MLFG_ALLOW_ABOVE_4K", iniPath.c_str(), "AllowAbove4K",     false);
         g_cfgEnablePacingStats = readBoolEnvOrIni("MLFG_PACING_STATS",  iniPath.c_str(), "EnablePacingStats", false);
         g_cfgDebugPacingLines  = readBoolEnvOrIni("MLFG_DEBUG_PACING",  iniPath.c_str(), "DebugPacingLines",  false);
@@ -593,15 +605,16 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.5.5.4-preview.4 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.5.5.4 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         logMsg("[RDNA-MLFG] %s Initializing (mode=%s self=%s pid=%lu exe=%s dir=%s scratchTarget=%llu B)\n",
             kBanner, g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)",
             selfFileName.c_str(), (unsigned long)GetCurrentProcessId(), exePath, dir.c_str(), (unsigned long long)NEW_SCRATCH_SIZE);
-        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.4-preview.4", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu);
+        mfg::initEngine(logMsg, iniPath, initOverlayCfg, dir, g_localDir, exePath, "1.5.5.4", g_cfgTelemetry, g_cfgGpuTimestamps, g_cfgBlockInputInMenu, g_cfgEnablePacingStats);
         mfg::setRdna2HotSwapCallbacks(ensureR2PackBySet, lookupR2ShaderBySet, quantizeR2ArenaCallback);
-        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d (ini=%s)\n",
+        logMsg("[RDNA-MLFG] Config: FrameGenMultiplier=%dx AutoVrrCap=%d ForceSyncPacing=%d TargetBaseFps=%d EnablePacingStats=%d DebugPacingLines=%d ForceRDNA2=%d RDNA2Int8=%d NeuralScale=%d AllowAbove4K=%d DisableLog=%d GpuTimestamps=%d Telemetry=%d BlockInputInMenu=%d MenuKey=%s(0x%02X) FpsKey=%s(0x%02X) (ini=%s)\n",
             g_cfgFrameGenMultiplier, (int)g_cfgAutoVrrCap, (int)g_cfgForceSync, g_cfgTargetBaseFps, (int)g_cfgEnablePacingStats, (int)g_cfgDebugPacingLines,
-            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu, iniPath.c_str());
+            (int)g_cfgForceRdna2, (int)g_cfgRdna2Int8, (int)g_cfgNeuralScale, (int)g_cfgAllowAbove4K, (int)g_cfgDisableLog, (int)g_cfgGpuTimestamps, (int)g_cfgTelemetry, (int)g_cfgBlockInputInMenu,
+            mfg::getMenuKeyLabel(), (unsigned)mfg::getMenuKeyVk(), mfg::getFpsKeyLabel(), (unsigned)mfg::getFpsKeyVk(), iniPath.c_str());
 
         // In Monolithic mode (amd_fidelityfx_dx12.dll), load the game's original monolithic DLL for Upscaler & non-FG effects
         if (g_monolithicMode) {
@@ -1674,23 +1687,39 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         void* pCb = *(void* const*)(raw + 24);
         void* hudRes = *(void* const*)(raw + 64);
         bool onlyGen = raw[116] != 0;
-        mfg::onConfigureFg(fgEn, pCb != nullptr);
-        mfg::onTeleFgConfigure(asyncW, hudRes != nullptr);
         uint32_t origFlags = *(const uint32_t*)(raw + 112);
+        bool modAsync   = (forceSync == 1 && asyncW);
+        bool modFlags   = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
+        bool modHudless = (hudRes != nullptr) &&
+                          (g_cfgDisableHudless == 1 || (g_cfgDisableHudless == 0 && mfg::shouldAutoDisableHudless()));
+        mfg::onConfigureFg(fgEn, pCb != nullptr);
+        mfg::onTeleFgConfigure(asyncW && !modAsync, hudRes != nullptr && !modHudless);
         if (g_cfgLogCount < 8) {
             g_cfgLogCount++;
-            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X presentCb=%p hudless=%p onlyGen=%d forceSync=%d\n",
-                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, pCb, hudRes, onlyGen ? 1 : 0, forceSync);
+            logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d flags=0x%X presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d\n",
+                fgEn ? 1 : 0, asyncW ? 1 : 0, origFlags, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0);
+            if (g_cfgLogCount == 1 && hudRes) {
+                auto* hr = (ID3D12Resource*)hudRes;
+                D3D12_RESOURCE_DESC rd = hr->GetDesc();
+                const uint32_t* ffx = (const uint32_t*)(raw + 72);
+                logMsg("[RDNA-MLFG] HUDLess Meta: d3d=%llux%u fmt=%d flags=0x%X | ffxType=%u ffxFmt=%u ffxDim=%ux%u ffxUsage=0x%X ffxState=0x%X\n",
+                    (unsigned long long)rd.Width, rd.Height, (int)rd.Format, (unsigned)rd.Flags,
+                    ffx[0], ffx[1], ffx[2], ffx[3], ffx[7], ffx[8]);
+            }
         }
-        bool modAsync = (forceSync == 1 && asyncW);
-        bool modFlags = (g_cfgDebugPacingLines && ((origFlags & 0x10u) == 0));
-        if (modAsync || modFlags) {
+        if (modAsync || modFlags || modHudless) {
             uint8_t* mut = const_cast<uint8_t*>(raw);
+            uint8_t savedHud[48];
             if (modAsync) mut[57] = 0;
             if (modFlags) *(uint32_t*)(mut + 112) = (origFlags | 0x10u);
+            if (modHudless) {
+                memcpy(savedHud, mut + 64, 48);
+                memset(mut + 64, 0, 48);
+            }
             ffxReturnCode_t rc = g_origConfigure(context, desc);
             if (modAsync) mut[57] = 1;
             if (modFlags) *(uint32_t*)(mut + 112) = origFlags;
+            if (modHudless) memcpy(mut + 64, savedHud, 48);
             return rc;
         }
     } else if (g_cfgLogCount < 8) {

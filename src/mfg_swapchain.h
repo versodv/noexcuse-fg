@@ -298,6 +298,7 @@ struct EngineState {
     int               dfgBlockedDownMult = 0;
     double            dfgPreProbeUtil = 0.0;
     double            dfgProbeFailUtil = 0.0;
+    double            dfgPeakBusyGpuUtil = 0.94;
     uint64_t          dfgLastStallTick = 0;
 
     // D3DKMT real-time GPU 3D/Compute utilization probe (zero external deps, prevents DFG CPU/GPU overlap ping-pong!)
@@ -453,6 +454,51 @@ struct EngineState {
     ID3D12DescriptorHeap* hudHeap = nullptr;
     UINT                 hudDescInc = 0;
     int                  hudDescLayers = 0;
+
+    // Deep Pacing/Content/Scanout Diagnostic (active ONLY when EnablePacingStats=1; zero overhead when off!)
+    bool                 pacingDiagEnabled = false;
+    struct DiagGpuEntry {
+        uint64_t fenceVal;
+        int64_t  cpuQpc;
+        int      kind;     // 0=R, 1=G0, 2=G1, 3=G2, 4=G3, 5=G4
+        int      mult;
+        UINT     presCnt;
+        UINT     syncRef;
+        int64_t  syncQpc;
+    };
+    static constexpr uint32_t DIAG_GPU_CAP = 256;
+    DiagGpuEntry         diagGpuRing[DIAG_GPU_CAP]{};
+    std::atomic<uint64_t> diagGpuWrite{0};
+    std::atomic<uint64_t> diagGpuRead{0};
+    ID3D12Fence*         diagGpuFence = nullptr;
+    uint64_t             diagGpuFenceSeq = 0;
+    HANDLE               diagGpuEvt = nullptr;
+    HANDLE               diagGpuThread = nullptr;
+    std::atomic<bool>    diagGpuStop{false};
+
+    ID3D12Resource*      diagPixBuf = nullptr;
+    UINT64               diagPixFenceVal = 0;
+    int                  diagPixPhase = 0; // 0=idle, 1=Rprev captured, 2=G0(+G1) captured, 3=Rcurr captured (awaiting fence)
+    bool                 diagPixHaveG1 = false;
+    int                  diagPixMult = 2;
+    uint64_t             diagPixCounter = 0;
+    uint64_t             diagPixNextBurst = 120;
+
+    // 1-thread pass190 b0 + t1/t2/t3/t7 inspector (EnablePacingStats=1 only)
+    ID3D12Device*        diagInspDev = nullptr;
+    ID3D12RootSignature* diagInspRs  = nullptr;
+    ID3D12PipelineState* diagInspPso = nullptr;
+    ID3D12Resource*      diagInspGpu = nullptr;
+    ID3D12Resource*      diagInspRb  = nullptr;
+    bool                 diagInspFailed = false;
+    bool                 diagInspPending = false;
+    uint64_t             diagInspSeq = 0;
+
+    // Automatic broken/black HUDLess watchdog (zero overhead after first healthy check!)
+    std::atomic<bool>    hudlessCurrentlyAttached{false};
+    std::atomic<bool>    autoDisableHudless{false};
+    bool                 hudlessGuardChecked = false;
+    int                  hudlessGuardBlackStreak = 0;
 };
 
 static EngineState g_mfg;
@@ -748,20 +794,18 @@ static uint32_t handleAmdPacerHookImpl(
             const float gpuPctNow = g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed);
             const float origProxyNow = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
             const bool haveGpuNow = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2) && (gpuPctNow > 1.0f);
-            // Unwind both fast scene speedups AND self-sustaining Presenter ratchet traps:
-            //   effBaseT is 99.0% of baseT, so when the Presenter sleeps longer than GPU render time
-            //   (e.g. after game startup, save-load hitch, or raising VRR cap), hybridWaitUntil jitter
-            //   pins dtP around 99.0-100.5% of baseT while GPU stays idle (<82%) and origProxyPresent
-            //   blocks waiting on Presenter (>= 12ms).
+            // Unwind both genuine scene speedups (>4.5% faster) AND true self-sustaining Presenter ratchet traps
+            // (where origProxyPresent actually blocks >= 6 ms waiting on Presenter while GPU has headroom).
+            // Never fire on steady CPU/GPU-limited frames where origProxyNow < 6 ms (effBaseT = 99.0% would
+            // otherwise cause false -6..-10% sawtooth unwinds every few frames, e.g. 282x in Cyberpunk 2077!).
             if (aboveVrr && g_mfg.pacerLastBaseT > loTicks) {
-                const bool fastSpeedup   = (dtP < (g_mfg.pacerLastBaseT * 965LL) / 1000LL);
-                const bool pacerCapped   = (dtP <= (g_mfg.pacerLastBaseT * 994LL) / 1000LL);
-                const bool ratchetLocked = haveGpuNow && (gpuPctNow < 82.0f) &&
-                    (origProxyNow >= 12.0f) && (dtP <= (g_mfg.pacerLastBaseT * 1008LL) / 1000LL);
-                if (fastSpeedup || ratchetLocked || (pacerCapped && haveGpuNow && gpuPctNow < 86.0f)) {
+                const bool fastSpeedup   = (dtP < (g_mfg.pacerLastBaseT * 955LL) / 1000LL);
+                const bool proxyBlocked  = (origProxyNow >= 6.0f);
+                const bool ratchetLocked = proxyBlocked &&
+                    (!haveGpuNow || gpuPctNow < 86.0f) &&
+                    (dtP <= (g_mfg.pacerLastBaseT * 1008LL) / 1000LL);
+                if (fastSpeedup || ratchetLocked) {
                     g_mfg.pacerDecayStreak += 2; // unwinds in 4 consecutive frames (~150ms)
-                } else if (pacerCapped) {
-                    g_mfg.pacerDecayStreak += 1; // unwinds in 8 consecutive frames even without GPU probe
                 } else {
                     g_mfg.pacerDecayStreak = 0;
                 }
@@ -769,8 +813,9 @@ static uint32_t handleAmdPacerHookImpl(
                 g_mfg.pacerDecayStreak = 0;
             }
             if (g_mfg.pacerDecayStreak >= 8) {
-                const int64_t pullPct = (haveGpuNow && gpuPctNow < 78.0f) ? 90LL : 94LL;
-                const int64_t pullT = std::clamp((g_mfg.pacerLastBaseT * pullPct) / 100LL, std::max(loTicks, vrrFloorTicks), hiTicks);
+                const int64_t pullPct = (origProxyNow >= 6.0f && haveGpuNow && gpuPctNow < 78.0f) ? 90LL : 94LL;
+                int64_t pullT = std::clamp((g_mfg.pacerLastBaseT * pullPct) / 100LL, std::max(loTicks, vrrFloorTicks), hiTicks);
+                if (origProxyNow < 6.0f && dtP > pullT) pullT = dtP; // on genuine speedup, never undershoot real dtP
                 sampleT = pullT;
                 for (int i = 0; i < g_mfg.pacerRingCount; ++i) {
                     if (g_mfg.pacerRing[i] > pullT) g_mfg.pacerRing[i] = pullT;
@@ -1008,13 +1053,33 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.4-preview.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
-    bool blockInputInMenu = true)
+    const char* version = "1.5.5.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
+    g_mfg.pacingDiagEnabled = enablePacingDiag;
     g_mfg.hudFixEnabled = (GetPrivateProfileIntA("Settings", "HudFix", 1, iniPath.c_str()) != 0);
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
+    {
+        char kbuf[32] = {};
+        if (GetEnvironmentVariableA("MLFG_MENU_KEY", kbuf, sizeof(kbuf)) == 0) {
+            GetPrivateProfileStringA("Settings", "MenuKey", "Home", kbuf, sizeof(kbuf), iniPath.c_str());
+        }
+        g_mfg.overlay.setMenuHotkey(kbuf);
+        char fbuf[32] = {};
+        if (GetEnvironmentVariableA("MLFG_FPS_KEY", fbuf, sizeof(fbuf)) == 0) {
+            GetPrivateProfileStringA("Settings", "FpsCounterKey", "PageUp", fbuf, sizeof(fbuf), iniPath.c_str());
+        }
+        char ebuf[16] = {};
+        bool startFps = false;
+        if (GetEnvironmentVariableA("MLFG_FPS_COUNTER", ebuf, sizeof(ebuf)) > 0) {
+            startFps = (atoi(ebuf) != 0 || _stricmp(ebuf, "true") == 0 || _stricmp(ebuf, "on") == 0);
+        } else {
+            startFps = (GetPrivateProfileIntA("Settings", "FpsCounter", 0, iniPath.c_str()) != 0);
+        }
+        g_mfg.overlay.setFpsCounterHotkey(fbuf, startFps);
+    }
     OverlaySettings cfg = initialCfg;
     if (cfg.selectedMode != MODE_DFG && (cfg.selectedMode < 2 || cfg.selectedMode > 6)) cfg.selectedMode = 2;
     if (cfg.vrrMode < VRR_MANUAL || cfg.vrrMode > VRR_OFF) cfg.vrrMode = VRR_AUTO;
@@ -1055,6 +1120,10 @@ static void setRdna2HotSwapCallbacks(
 
 static int getDesiredRdna2Profile() { return g_mfg.desiredRdna2Profile.load(std::memory_order_acquire); }
 static int getDesiredNeuralScale()  { return g_mfg.desiredNeuralScale.load(std::memory_order_acquire); }
+static const char* getMenuKeyLabel() { return g_mfg.overlay.getMenuKeyLabel(); }
+static uint8_t     getMenuKeyVk()    { return g_mfg.overlay.getMenuVk(); }
+static const char* getFpsKeyLabel()  { return g_mfg.overlay.getFpsKeyLabel(); }
+static uint8_t     getFpsKeyVk()     { return g_mfg.overlay.getFpsCounterVk(); }
 
 static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
     g_mfg.tele.setBackendPath(p, fbReason);
@@ -1079,7 +1148,11 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
 }
 static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
 static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
-static void onTeleFgConfigure(bool asyncW, bool hudless) { g_mfg.tele.onFgConfigure(asyncW, hudless); }
+static void onTeleFgConfigure(bool asyncW, bool hudless) {
+    g_mfg.hudlessCurrentlyAttached.store(hudless, std::memory_order_release);
+    g_mfg.tele.onFgConfigure(asyncW, hudless);
+}
+static bool shouldAutoDisableHudless() { return g_mfg.autoDisableHudless.load(std::memory_order_acquire); }
 static void onTelePrepDispatch(uint32_t rW, uint32_t rH, float fovRad) { g_mfg.tele.onPrepDispatch(rW, rH, fovRad); }
 static void flushSessionBenchmark(const char* reason) { g_mfg.tele.flushSessionReport(reason); }
 
@@ -1242,8 +1315,36 @@ static void drainPresentQueueGpu() {
     }
 }
 
+static void stopDiagProbes() {
+    if (g_mfg.diagGpuThread) {
+        g_mfg.diagGpuStop.store(true, std::memory_order_seq_cst);
+        if (g_mfg.diagGpuEvt) SetEvent(g_mfg.diagGpuEvt);
+        WaitForSingleObject(g_mfg.diagGpuThread, 1000);
+        CloseHandle(g_mfg.diagGpuThread);
+        g_mfg.diagGpuThread = nullptr;
+    }
+    if (g_mfg.diagGpuEvt)   { CloseHandle(g_mfg.diagGpuEvt); g_mfg.diagGpuEvt = nullptr; }
+    if (g_mfg.diagGpuFence) { g_mfg.diagGpuFence->Release(); g_mfg.diagGpuFence = nullptr; }
+    g_mfg.diagGpuFenceSeq = 0;
+    g_mfg.diagGpuWrite.store(0, std::memory_order_release);
+    g_mfg.diagGpuRead.store(0, std::memory_order_release);
+    g_mfg.diagGpuStop.store(false, std::memory_order_release);
+    if (g_mfg.diagPixBuf)   { g_mfg.diagPixBuf->Release(); g_mfg.diagPixBuf = nullptr; }
+    g_mfg.diagPixFenceVal = 0;
+    g_mfg.diagPixPhase = 0;
+    g_mfg.diagPixHaveG1 = false;
+    if (g_mfg.diagInspPso) { g_mfg.diagInspPso->Release(); g_mfg.diagInspPso = nullptr; }
+    if (g_mfg.diagInspRs)  { g_mfg.diagInspRs->Release();  g_mfg.diagInspRs = nullptr; }
+    if (g_mfg.diagInspGpu) { g_mfg.diagInspGpu->Release(); g_mfg.diagInspGpu = nullptr; }
+    if (g_mfg.diagInspRb)  { g_mfg.diagInspRb->Release();  g_mfg.diagInspRb = nullptr; }
+    g_mfg.diagInspDev = nullptr;
+    g_mfg.diagInspPending = false;
+    g_mfg.diagInspSeq = 0;
+}
+
 static void releasePresentGpuResources() {
     drainPresentQueueGpu();
+    stopDiagProbes();
     g_mfg.overlay.releaseGpu();
     g_mfg.tele.gpuTs.release();
     releaseExtraTextures();
@@ -1960,6 +2061,9 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     }
     nd.Format = g_mfg.extraUavCapable ? hudFixStripSrgb(rd.Format) : rd.Format;
     nd.Flags = g_mfg.extraUavCapable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    g_mfg.extraW = (UINT)rd.Width;
+    g_mfg.extraH = rd.Height;
+    g_mfg.extraFmt = nd.Format;
     for (int i = g_mfg.extraLayersAlloc; i < neededLayers; i++) {
         for (int s = 0; s < RING_SLOTS; s++) {
             HRESULT hrc = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
@@ -1968,6 +2072,7 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
                 g_mfg.extraUavCapable = false;
                 nd.Format = rd.Format;
                 nd.Flags = D3D12_RESOURCE_FLAG_NONE;
+                g_mfg.extraFmt = nd.Format;
                 hrc = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.extraRing[s][i]));
             }
@@ -1979,11 +2084,9 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
                 return false;
             }
         }
+        std::atomic_thread_fence(std::memory_order_release);
         g_mfg.extraLayersAlloc = i + 1;
     }
-    g_mfg.extraW = (UINT)rd.Width;
-    g_mfg.extraH = rd.Height;
-    g_mfg.extraFmt = nd.Format;
     if (g_mfg.log) {
         g_mfg.log("[RDNA-MLFG] MFG: Allocated %dx%d ring buffers lazily (%ux%u fmt=%d)\n",
             RING_SLOTS, g_mfg.extraLayersAlloc, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt);
@@ -2213,13 +2316,14 @@ static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
         }
         return;
     }
+    const DXGI_FORMAT uavFmt = hudFixStripSrgb(g_mfg.extraFmt);
     if (!g_mfg.hudTex) {
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC nd = {};
         nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         nd.Width = g_mfg.extraW; nd.Height = g_mfg.extraH;
         nd.DepthOrArraySize = 1; nd.MipLevels = 1;
-        nd.Format = g_mfg.extraFmt; nd.SampleDesc.Count = 1;
+        nd.Format = uavFmt; nd.SampleDesc.Count = 1;
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.hudTex)))) {
             hudFixDisable("hudTex allocation failed");
@@ -2228,15 +2332,18 @@ static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
         g_mfg.hudDescLayers = 0;
     }
     constexpr int STRIDE = 2 + MAX_EXTRA_FRAMES;
-    if (g_mfg.hudDescLayers != g_mfg.extraLayersAlloc) {
+    const int curLayers = g_mfg.extraLayersAlloc;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (g_mfg.hudDescLayers != curLayers) {
+        drainPresentQueueGpu();
         D3D12_CPU_DESCRIPTOR_HANDLE base = g_mfg.hudHeap->GetCPUDescriptorHandleForHeapStart();
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-        sv.Format = g_mfg.extraFmt;
+        sv.Format = uavFmt;
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.Texture2D.MipLevels = 1;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
-        uv.Format = g_mfg.extraFmt;
+        uv.Format = uavFmt;
         uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         for (int s = 0; s < RING_SLOTS; s++) {
             if (!g_mfg.g0RawRing[s] || !g_mfg.extraRing[s][0]) continue;
@@ -2245,12 +2352,12 @@ static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
             dev->CreateShaderResourceView(g_mfg.hudTex, &sv, h0);
             dev->CreateShaderResourceView(g_mfg.g0RawRing[s], &sv, {h0.ptr + g_mfg.hudDescInc});
             for (int e = 0; e < MAX_EXTRA_FRAMES; e++) {
-                ID3D12Resource* target = (e < g_mfg.extraLayersAlloc && g_mfg.extraRing[s][e])
+                ID3D12Resource* target = (e < curLayers && g_mfg.extraRing[s][e])
                     ? g_mfg.extraRing[s][e] : g_mfg.extraRing[s][0];
                 dev->CreateUnorderedAccessView(target, nullptr, &uv, {h0.ptr + (SIZE_T)(2 + e) * g_mfg.hudDescInc});
             }
         }
-        g_mfg.hudDescLayers = g_mfg.extraLayersAlloc;
+        g_mfg.hudDescLayers = curLayers;
     }
 
     uint32_t cmdSlot = 0;
@@ -2283,8 +2390,8 @@ static void submitHudFix(ID3D12Resource* bb0, int slot, int cnt) {
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_mfg.hudRootSig);
     cl->SetPipelineState(g_mfg.hudPso);
-    const float thr = (g_mfg.extraFmt == DXGI_FORMAT_R10G10B10A2_UNORM) ? (2.5f / 1023.0f)
-                    : (g_mfg.extraFmt == DXGI_FORMAT_R8G8B8A8_UNORM || g_mfg.extraFmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? (2.5f / 255.0f)
+    const float thr = (uavFmt == DXGI_FORMAT_R10G10B10A2_UNORM) ? (2.5f / 1023.0f)
+                    : (uavFmt == DXGI_FORMAT_R8G8B8A8_UNORM || uavFmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? (1.5f / 255.0f)
                     : 0.004f;
     uint32_t thrBits = 0;
     memcpy(&thrBits, &thr, sizeof(thrBits));
@@ -2697,6 +2804,225 @@ static void STDMETHODCALLTYPE hook_MfgSetCBV(ID3D12GraphicsCommandList* cl, UINT
     cbvFn(cl, slot, addr);
 }
 
+static const char kDiagInspHlsl[] =
+    "cbuffer B0 : register(b0) {\n"
+    "  uint2 renderSize; uint2 displaySize;\n"
+    "  int reset; uint tf; int hudAtt; int flags;\n"
+    "  float2 minMaxLum; float2 rectMin; float2 rectMax; uint2 pad1;\n"
+    "};\n"
+    "Texture2D<float4> t1_rgb0 : register(t1);\n"
+    "Texture2D<float4> t2_rgb1 : register(t2);\n"
+    "Texture2D<float2> t3_f0   : register(t3);\n"
+    "Texture2D<float2> t4_f1   : register(t4);\n"
+    "Texture2D<uint2>  t5_s0   : register(t5);\n"
+    "Texture2D<uint2>  t6_s1   : register(t6);\n"
+    "Texture2D<float4> t7_ui   : register(t7);\n"
+    "RWByteAddressBuffer Out   : register(u0);\n"
+    "float3 s2l(float3 c) { float3 x = max(c, 0.0f); return x * (x * (x * 0.305306011f + 0.682171111f) + 0.012522878f); }\n"
+    "float hudA(float3 a, float3 b) {\n"
+    "  float3 d = abs(a - b); if (max(d.r, max(d.g, d.b)) <= 0.002f) return 0.0f;\n"
+    "  float3 la = (tf == 0u) ? s2l(a) : a; float3 lb = (tf == 0u) ? s2l(b) : b;\n"
+    "  float3 mx = max(la, lb); float3 mn = min(la, lb);\n"
+    "  float3 rt = float3(mx.r!=0?mn.r/mx.r:0, mx.g!=0?mn.g/mx.g:0, mx.b!=0?mn.b/mx.b:0);\n"
+    "  float3 rel = saturate((1.0f - rt) * 10.0f);\n"
+    "  return max(rel.r, max(rel.g, rel.b));\n"
+    "}\n"
+    "[numthreads(1,1,1)]\n"
+    "void main() {\n"
+    "  uint W, H, fW, fH;\n"
+    "  t1_rgb0.GetDimensions(W, H);\n"
+    "  t3_f0.GetDimensions(fW, fH);\n"
+    "  int2 c = int2(W / 2u, H / 2u);\n"
+    "  float3 c0 = t1_rgb0.Load(int3(c, 0)).rgb;\n"
+    "  float3 c1 = t2_rgb1.Load(int3(c, 0)).rgb;\n"
+    "  float3 ui = t7_ui.Load(int3(c, 0)).rgb;\n"
+    "  float2 f0 = t3_f0.Load(int3(int2(fW / 2u, fH / 2u), 0)).xy;\n"
+    "  float2 f1 = t4_f1.Load(int3(int2(fW / 2u, fH / 2u), 0)).xy;\n"
+    "  float aC = hudA(c1, ui);\n"
+    "  uint hiCnt = 0u;\n"
+    "  uint rgb1Lit = 0u;\n"
+    "  uint uiLit = 0u;\n"
+    "  float maxF = 0.0f;\n"
+    "  [unroll] for (uint gy = 1u; gy <= 5u; ++gy) {\n"
+    "    [unroll] for (uint gx = 1u; gx <= 5u; ++gx) {\n"
+    "      int2 p = int2((W * gx) / 6u, (H * gy) / 6u);\n"
+    "      float3 p1 = t2_rgb1.Load(int3(p, 0)).rgb;\n"
+    "      float3 pu = t7_ui.Load(int3(p, 0)).rgb;\n"
+    "      if (max(p1.r, max(p1.g, p1.b)) > 0.004f) rgb1Lit++;\n"
+    "      if (max(pu.r, max(pu.g, pu.b)) > 0.015f) uiLit++;\n"
+    "      float a = hudA(p1, pu);\n"
+    "      if (a >= 0.999f) hiCnt++;\n"
+    "      int2 fp = int2((fW * gx) / 6u, (fH * gy) / 6u);\n"
+    "      float2 fv = t3_f0.Load(int3(fp, 0)).xy;\n"
+    "      maxF = max(maxF, length(fv));\n"
+    "    }\n"
+    "  }\n"
+    "  Out.Store4(0,  uint4(renderSize.x, renderSize.y, displaySize.x, displaySize.y));\n"
+    "  Out.Store4(16, uint4((uint)reset, tf, (uint)hudAtt, (uint)flags));\n"
+    "  Out.Store4(32, asuint(float4(rectMin.x, rectMin.y, rectMax.x, rectMax.y)));\n"
+    "  Out.Store4(48, uint4(W, H, hiCnt | (uiLit << 8u) | (rgb1Lit << 16u), asuint(aC)));\n"
+    "  Out.Store4(64, asuint(float4(c0.r, c0.g, c0.b, maxF)));\n"
+    "  Out.Store4(80, asuint(float4(c1.r, c1.g, c1.b, f0.x)));\n"
+    "  Out.Store4(96, asuint(float4(ui.r, ui.g, ui.b, f0.y)));\n"
+    "  Out.Store4(112, asuint(float4(f1.x, f1.y, minMaxLum.x, minMaxLum.y)));\n"
+    "}\n";
+
+static void runDiagPass190Inspector(
+    ID3D12Device* dev,
+    ID3D12GraphicsCommandList* cl,
+    D3D12_GPU_DESCRIPTOR_HANDLE srvTableGpu,
+    D3D12_GPU_VIRTUAL_ADDRESS cbvB0,
+    EngineState::PfnClSetRootSig setRootSigFn,
+    EngineState::PfnClSetPSO psoFn,
+    EngineState::PfnClSetRootTbl setRootTblFn,
+    EngineState::PfnClSetCBV cbvFn,
+    EngineState::PfnClDispatch dispFn)
+{
+    const bool wantGuard = !g_mfg.hudlessGuardChecked &&
+                           g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
+                           !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+    if ((!g_mfg.pacingDiagEnabled && !wantGuard) || g_mfg.diagInspFailed || !dev || !cl) return;
+    const uint64_t seq = ++g_mfg.diagInspSeq;
+    const bool hitDiag  = g_mfg.pacingDiagEnabled && (seq == 15ULL || (seq % 120ULL) == 0ULL);
+    const bool hitGuard = wantGuard && (seq == 30ULL || (seq > 30ULL && (seq % 60ULL) == 0ULL && seq <= 1800ULL));
+    if (!hitDiag && !hitGuard) return;
+
+    if (g_mfg.diagInspPending && g_mfg.diagInspRb) {
+        const uint32_t* u = nullptr;
+        D3D12_RANGE rr = { 0, 128 };
+        if (SUCCEEDED(g_mfg.diagInspRb->Map(0, &rr, (void**)&u)) && u) {
+            const float* f = (const float*)u;
+            const uint32_t hiCnt   = (u[14] & 0xFFu);
+            const uint32_t uiLit   = ((u[14] >> 8u) & 0xFFu);
+            const uint32_t rgb1Lit = ((u[14] >> 16u) & 0xFFu);
+            const int hudAtt = (int)u[6];
+            if (wantGuard && hudAtt != 0) {
+                if (rgb1Lit >= 1u) {
+                    // HUDLess has valid non-black scene pixels -> healthy! Stop checking permanently.
+                    g_mfg.hudlessGuardChecked = true;
+                    g_mfg.hudlessGuardBlackStreak = 0;
+                } else if (uiLit >= 10u) {
+                    // presentColor (hudUi) is brightly lit on >=10/25 grid points while HUDLess (rgb1) is 0/25 pure black!
+                    g_mfg.hudlessGuardBlackStreak++;
+                    if (g_mfg.hudlessGuardBlackStreak >= 2) {
+                        g_mfg.autoDisableHudless.store(true, std::memory_order_release);
+                        g_mfg.hudlessGuardChecked = true;
+                        if (g_mfg.log) {
+                            g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detected broken all-black HUDLess texture (rgb1=0/25 lit vs presentColor=%u/25 lit, hudAlpha>=0.99=%u/25) -> automatically switching to presentColor for true MLFG interpolation!\n",
+                                uiLit, hiCnt);
+                        }
+                    }
+                }
+            }
+            if (g_mfg.pacingDiagEnabled && g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] [PASS190-INSPECT] reset=%d tf=%u hudAtt=%d flags=0x%X rect=(%.2f,%.2f)-(%.2f,%.2f) ren=%ux%u disp=%ux%u tex=%ux%u | rgb0=(%.3f,%.3f,%.3f) rgb1=(%.3f,%.3f,%.3f) hudUi=(%.3f,%.3f,%.3f) | f0=(%.4f,%.4f) f1=(%.4f,%.4f) maxF=%.4f | hudAlphaC=%.3f grid>=0.99=%u/25 lit(rgb1=%u,ui=%u) lum=(%.1f,%.1f)\n",
+                    (int)u[4], u[5], hudAtt, u[7],
+                    f[8], f[9], f[10], f[11],
+                    u[0], u[1], u[2], u[3], u[12], u[13],
+                    f[16], f[17], f[18], f[20], f[21], f[22], f[24], f[25], f[26],
+                    f[23], f[27], f[28], f[29], f[19], f[15], hiCnt, rgb1Lit, uiLit, f[30], f[31]);
+            }
+            D3D12_RANGE wr = { 0, 0 };
+            g_mfg.diagInspRb->Unmap(0, &wr);
+        }
+        g_mfg.diagInspPending = false;
+        if (!g_mfg.pacingDiagEnabled && g_mfg.hudlessGuardChecked) return;
+    }
+    if (!g_mfg.pacingDiagEnabled && seq >= 1800ULL) {
+        g_mfg.hudlessGuardChecked = true;
+        return;
+    }
+
+    if (!g_mfg.diagInspPso || g_mfg.diagInspDev != dev) {
+        using PfnD3DCompile = HRESULT (WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+                                                LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE hc = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hc) hc = LoadLibraryA("d3dcompiler_47.dll");
+        auto pCompile = hc ? (PfnD3DCompile)GetProcAddress(hc, "D3DCompile") : nullptr;
+        if (!pCompile) { g_mfg.diagInspFailed = true; return; }
+        ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+        HRESULT hr = pCompile(kDiagInspHlsl, sizeof(kDiagInspHlsl) - 1, "noexcuse_insp", nullptr, nullptr,
+                              "main", "cs_5_0", 0, 0, &cs, &err);
+        if (err) {
+            if (FAILED(hr) && g_mfg.log) g_mfg.log("[RDNA-MLFG] [PASS190-INSPECT] compile err: %s\n", (const char*)err->GetBufferPointer());
+            err->Release();
+        }
+        if (FAILED(hr) || !cs) { g_mfg.diagInspFailed = true; return; }
+
+        D3D12_DESCRIPTOR_RANGE srvRange = {};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 7;
+        srvRange.BaseShaderRegister = 1; // t1..t7
+        D3D12_ROOT_PARAMETER rp[3] = {};
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[0].DescriptorTable = { 1, &srvRange };
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        rp[1].Descriptor = { 0, 0 }; // b0
+        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        rp[2].Descriptor = { 0, 0 }; // u0
+        rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsd = { 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        ID3DBlob* sig = nullptr; ID3DBlob* serr = nullptr;
+        hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
+        if (serr) serr->Release();
+        if (FAILED(hr) || !sig) { cs->Release(); g_mfg.diagInspFailed = true; return; }
+        hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_mfg.diagInspRs));
+        sig->Release();
+        if (FAILED(hr) || !g_mfg.diagInspRs) { cs->Release(); g_mfg.diagInspFailed = true; return; }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = g_mfg.diagInspRs;
+        pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+        hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_mfg.diagInspPso));
+        cs->Release();
+        if (FAILED(hr) || !g_mfg.diagInspPso) { g_mfg.diagInspFailed = true; return; }
+
+        D3D12_HEAP_PROPERTIES dhp = { D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_HEAP_PROPERTIES rhp = { D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 256; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(dev->CreateCommittedResource(&dhp, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.diagInspGpu)))) {
+            g_mfg.diagInspFailed = true; return;
+        }
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(dev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_mfg.diagInspRb)))) {
+            g_mfg.diagInspFailed = true; return;
+        }
+        g_mfg.diagInspDev = dev;
+    }
+
+    D3D12_RESOURCE_BARRIER b0 = {};
+    b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b0.Transition = { g_mfg.diagInspGpu, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    cl->ResourceBarrier(1, &b0);
+
+    setRootSigFn(cl, g_mfg.diagInspRs);
+    psoFn(cl, g_mfg.diagInspPso);
+    setRootTblFn(cl, 0, srvTableGpu);
+    cbvFn(cl, 1, cbvB0);
+    cl->SetComputeRootUnorderedAccessView(2, g_mfg.diagInspGpu->GetGPUVirtualAddress());
+    dispFn(cl, 1, 1, 1);
+
+    D3D12_RESOURCE_BARRIER b1 = {};
+    b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1.Transition = { g_mfg.diagInspGpu, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    cl->ResourceBarrier(1, &b1);
+    cl->CopyBufferRegion(g_mfg.diagInspRb, 0, g_mfg.diagInspGpu, 0, 128);
+    D3D12_RESOURCE_BARRIER b2 = {};
+    b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2.Transition = { g_mfg.diagInspGpu, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON };
+    cl->ResourceBarrier(1, &b2);
+
+    g_mfg.diagInspPending = true;
+}
+
 static bool tryFusedMultiDispatch(
     ID3D12GraphicsCommandList* cl,
     EngineState::ContextPsos* cp,
@@ -2822,6 +3148,11 @@ static bool tryFusedMultiDispatch(
     cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
     cl->SetComputeRoot32BitConstant(4, fuseHudRaw ? 1u : 0u, 0);
     dispFn(cl, gx, gy, gz);
+
+    if (g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && hasT7 && !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) {
+        runDiagPass190Inspector(cp->fgDevice, cl, {sliceGpu + 7ULL * inc}, g_mfg.curAmdCbv[2],
+            setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn);
+    }
 
     // 5. Batch transition extraRing (+ curHudRaw if fused): UNORDERED_ACCESS -> COMMON
     D3D12_RESOURCE_BARRIER bOut[MAX_EXTRA_FRAMES + 1] = {};
@@ -3227,9 +3558,10 @@ static HRESULT handleProxyPresent(
     }
 
     // 5. Base-Preserving Dynamic MFG (DFG 2x <-> 3x <-> 4x <-> 5x <-> 6x) + DVFS Headroom Probe:
-    //    - Keeps >=15% output deficit (maxOut < 85% goal) AND preserves Base FPS within 85% (<=15% sacrifice vs uncapped)
-    //      so DFG avoids crushing real Base FPS (e.g. stays 4x @55->220 instead of 5x @46.3->231.6) unless scene drops!
-    //    - Auto-clears anti-ping-pong locks cleanly so multiplier never stays frozen across scene transitions.
+    //    - Preserves real Base FPS within 90% (<=10% sacrifice vs uncapped) so a moderate dip (e.g. 70->66 FPS on 240Hz)
+    //      stays at 3x (66->198 FPS, ~95% GPU) instead of crushing Base to 57.9 FPS at 4x (~75% GPU)!
+    //    - Only steps up N -> N+1 when uncapped Base genuinely drops near the next tier's ceiling (<=10% Base cost)
+    //      and steps back down cleanly with >=7% hysteresis (>17% Base crush) -> zero ping-pong!
     if (cfg.selectedMode == MODE_DFG && fgOn && dfgGoalOutFps >= 40.0 &&
         (nowTick >= g_mfg.dfgSwitchGraceUntilTick))
     {
@@ -3239,7 +3571,15 @@ static HRESULT handleProxyPresent(
         const bool haveGpu          = g_mfg.gpuProbeReady && (g_mfg.gpuProbeSamples >= 2);
         const double gpuUtilNow     = g_mfg.emaGpuUtil;
         if (haveGpu) {
-            const double effGpuUtil     = std::clamp(gpuUtilNow, 0.12, 1.0);
+            // Track actual peak GPU utilization when uncapped (Async Compute / RT titles often saturate at 88-92%, not 100%).
+            if (g_mfg.emaVrrWaitMs < 0.5 && gpuUtilNow >= 0.78) {
+                double obsPeak = std::clamp(gpuUtilNow, 0.86, 1.0);
+                g_mfg.dfgPeakBusyGpuUtil = g_mfg.dfgPeakBusyGpuUtil * 0.90 + obsPeak * 0.10;
+            }
+            const double normUtil       = (g_mfg.emaVrrWaitMs >= 0.5)
+                ? (gpuUtilNow / std::clamp(g_mfg.dfgPeakBusyGpuUtil, 0.86, 1.0))
+                : gpuUtilNow;
+            const double effGpuUtil     = std::clamp(normUtil, 0.12, 1.0);
             const double gpuUncappedFps = curBaseFps / effGpuUtil;
             rawBaseFps = std::min(cpuUncappedFps, gpuUncappedFps);
         }
@@ -3275,14 +3615,15 @@ static HRESULT handleProxyPresent(
 
         const double prevMultGoalRatio  = (rawBaseFps * (double)(curMult - 1)) / dfgGoalOutFps;
         const double cappedBaseAtCur    = dfgGoalOutFps / (double)curMult;
-        // Direct Step-Down: either (N-1) already covers >=98% of goal (+13% hysteresis vs <85% Step-Up),
-        // or current multiplier is crushing Base >18% while (N-1) still sustains >=86% of goal.
-        const bool baseOverCrushedAtCur = (curMult > 2) && (cappedBaseAtCur < rawBaseFps * 0.82) && (prevMultGoalRatio >= 0.86);
-        const bool directDownReady      = (curMult > 2) && ((prevMultGoalRatio >= 0.98) || baseOverCrushedAtCur);
-
         // Speculative DVFS probe works BOTH under VRR cap (vrrWait >= 1.5ms) AND VRR=OFF when output overshoots goal by >=10%.
         const bool blockedAtCurMult = haveGpu && (g_mfg.dfgBlockedDownMult == curMult) &&
             (g_mfg.dfgProbeFailUtil > 0.10) && (gpuUtilNow >= g_mfg.dfgProbeFailUtil - 0.06);
+        // Direct Step-Down: either (N-1) already covers >=98% of goal, or current multiplier is crushing Base >17%
+        // while (N-1) still sustains >=83% of goal (+7% hysteresis vs <=10% Step-Up Base sacrifice -> zero ping-pong!).
+        // Guard VRR-extrapolated direct step-down with !blockedAtCurMult so Async/RT titles never ping-pong 3x <-> 4x!
+        const bool baseOverCrushedAtCur = (curMult > 2) && (cappedBaseAtCur < rawBaseFps * 0.83) && (prevMultGoalRatio >= 0.83);
+        const bool vrrDirectBlocked     = (g_mfg.emaVrrWaitMs >= 1.0) && blockedAtCurMult;
+        const bool directDownReady      = (curMult > 2) && !vrrDirectBlocked && ((prevMultGoalRatio >= 0.98) || baseOverCrushedAtCur);
         const bool canProbeOut = (g_mfg.emaVrrWaitMs >= 1.5) ||
             (cfg.vrrMode == VRR_OFF && (curBaseFps * (double)curMult >= dfgGoalOutFps * 1.10));
         const bool probeEligible = (curMult > 2) && canProbeOut &&
@@ -3299,22 +3640,22 @@ static HRESULT handleProxyPresent(
             (nowTick - g_mfg.dfgProbeReadySinceTick >= probeDelayMs) &&
             (nowTick - g_mfg.dfgLastSwitchTick >= probeDelayMs);
 
-        // Step-UP guard with Base 15% protection:
+        // Step-UP guard with Base 10% protection (avoids unnecessary Base FPS sacrifice / GPU drop):
         //   1) Ignore Step-UP for 2000 ms after any >100 ms game loading/shader hitch.
-        //   2) Require >=15% output deficit (maxOutCur < dfgGoalOutFps * 0.85) AND cappedBaseAtNext >= rawBaseFps * 0.85 (>= 28 FPS).
+        //   2) Require output deficit (maxOutCur < dfgGoalOutFps * 0.88) AND cappedBaseAtNext >= rawBaseFps * 0.90 (>= 28 FPS).
         const bool recentStall         = (g_mfg.dfgLastStallTick > 0) && ((nowTick - g_mfg.dfgLastStallTick) < 2000ULL);
         const int nextMult             = curMult + 1;
         const double cappedBaseAtNext  = dfgGoalOutFps / (double)nextMult;
-        const bool basePreservedAtNext = (cappedBaseAtNext >= 28.0) && (cappedBaseAtNext >= rawBaseFps * 0.85);
+        const bool basePreservedAtNext = (cappedBaseAtNext >= 28.0) && (cappedBaseAtNext >= rawBaseFps * 0.90);
         const bool vrrOffAlreadyFull   = (cfg.vrrMode == VRR_OFF) && (curBaseFps * (double)curMult >= dfgGoalOutFps * 0.90);
-        if (curMult < 6 && !recentStall && maxOutCur < dfgGoalOutFps * 0.85 && basePreservedAtNext && !vrrOffAlreadyFull) {
+        if (curMult < 6 && !recentStall && maxOutCur < dfgGoalOutFps * 0.88 && basePreservedAtNext && !vrrOffAlreadyFull) {
             if (g_mfg.dfgUpSinceTick == 0) g_mfg.dfgUpSinceTick = nowTick;
             g_mfg.dfgDownSinceTick = 0;
             if ((nowTick - g_mfg.dfgUpSinceTick >= 850ULL) && (nowTick - g_mfg.dfgLastSwitchTick >= 1200ULL)) {
                 int idealMult = std::clamp((int)std::ceil((dfgGoalOutFps * 0.97) / std::max(20.0, rawBaseFps)), curMult + 1, 6);
                 while (idealMult > curMult + 1 &&
                        ((dfgGoalOutFps / (double)idealMult) < 28.0 ||
-                        (dfgGoalOutFps / (double)idealMult) < rawBaseFps * 0.85)) {
+                        (dfgGoalOutFps / (double)idealMult) < rawBaseFps * 0.90)) {
                     idealMult--;
                 }
                 int newMult = (maxOutCur < dfgGoalOutFps * 0.72) ? idealMult : std::min(curMult + 1, 6);
@@ -3513,6 +3854,227 @@ static HRESULT STDMETHODCALLTYPE hook_ProxyPresent1(IDXGISwapChain1* sc, UINT si
 }
 
 // ============================================================================
+// Deep GPU-Complete + Pixel-Diff + DXGI Scanout Diagnostic (EnablePacingStats=1)
+// ============================================================================
+static DWORD WINAPI diagGpuWatcherThread(LPVOID) {
+    const double qpcMs = (g_mfg.qpcFreq.QuadPart > 0) ? ((double)g_mfg.qpcFreq.QuadPart / 1000.0) : 1.0;
+    int64_t prevCpuQpc = 0;
+    int64_t prevGpuQpc = 0;
+    UINT    prevPres   = 0;
+    UINT    prevRef    = 0;
+    int64_t winStartQpc = 0;
+    UINT    winStartPres = 0;
+    UINT    winStartRef  = 0;
+    uint64_t winFrames   = 0;
+    double   winSumGpuLag = 0.0;
+    double   winMinGpuDtGen = 999.0;
+    double   winMaxGpuDtGen = 0.0;
+    int      winClumpedGen = 0;
+    int      winTotalGen   = 0;
+    uint64_t sampleNum = 0;
+
+    while (!g_mfg.diagGpuStop.load(std::memory_order_acquire)) {
+        uint64_t ri = g_mfg.diagGpuRead.load(std::memory_order_relaxed);
+        uint64_t wi = g_mfg.diagGpuWrite.load(std::memory_order_acquire);
+        if (ri >= wi) {
+            Sleep(1);
+            continue;
+        }
+        if (wi - ri > EngineState::DIAG_GPU_CAP - 4u) {
+            ri = wi - (EngineState::DIAG_GPU_CAP - 4u);
+            g_mfg.diagGpuRead.store(ri, std::memory_order_release);
+        }
+        const auto e = g_mfg.diagGpuRing[ri & (EngineState::DIAG_GPU_CAP - 1u)];
+        g_mfg.diagGpuRead.store(ri + 1, std::memory_order_release);
+
+        if (!g_mfg.diagGpuFence || !g_mfg.diagGpuEvt) break;
+        if (g_mfg.diagGpuFence->GetCompletedValue() < e.fenceVal) {
+            if (FAILED(g_mfg.diagGpuFence->SetEventOnCompletion(e.fenceVal, g_mfg.diagGpuEvt))) continue;
+            DWORD w = WaitForSingleObject(g_mfg.diagGpuEvt, 100);
+            if (w != WAIT_OBJECT_0 || g_mfg.diagGpuStop.load(std::memory_order_acquire)) continue;
+        }
+        LARGE_INTEGER gq{};
+        QueryPerformanceCounter(&gq);
+        const double cpuDt  = (prevCpuQpc > 0) ? (double(e.cpuQpc - prevCpuQpc) / qpcMs) : 0.0;
+        const double gpuDt  = (prevGpuQpc > 0) ? (double(gq.QuadPart - prevGpuQpc) / qpcMs) : 0.0;
+        const double gpuLag = double(gq.QuadPart - e.cpuQpc) / qpcMs;
+        const int dPres = (prevPres > 0 && e.presCnt >= prevPres) ? (int)(e.presCnt - prevPres) : 0;
+        const int dRef  = (prevRef  > 0 && e.syncRef >= prevRef)  ? (int)(e.syncRef - prevRef)  : 0;
+        prevCpuQpc = e.cpuQpc;
+        prevGpuQpc = gq.QuadPart;
+        prevPres   = e.presCnt;
+        prevRef    = e.syncRef;
+        sampleNum++;
+
+        if (winStartQpc == 0) {
+            winStartQpc  = gq.QuadPart;
+            winStartPres = e.presCnt;
+            winStartRef  = e.syncRef;
+        }
+        winFrames++;
+        winSumGpuLag += gpuLag;
+        if (e.kind > 0 && gpuDt > 0.0) {
+            winTotalGen++;
+            if (gpuDt < winMinGpuDtGen) winMinGpuDtGen = gpuDt;
+            if (gpuDt > winMaxGpuDtGen) winMaxGpuDtGen = gpuDt;
+            if (gpuDt < 0.75) winClumpedGen++;
+        }
+
+        // Print 12 consecutive frames every 400 samples to see exact R -> G0 -> G1 -> G2 -> R GPU timeline!
+        if (g_mfg.log && ((sampleNum % 400ULL) >= 1ULL && (sampleNum % 400ULL) <= 12ULL)) {
+            static const char* kNames[6] = { "R ", "G0", "G1", "G2", "G3", "G4" };
+            const char* nm = (e.kind >= 0 && e.kind < 6) ? kNames[e.kind] : "??";
+            g_mfg.log("[RDNA-MLFG] [GPU-PACING] #%llu (%dx) %s | cpuDt=%5.2fms gpuDt=%5.2fms gpuLag=%6.2fms | dxgiPres=%u(+%d) dxgiRef=%u(+%d)\n",
+                (unsigned long long)sampleNum, e.mult, nm, cpuDt, gpuDt, gpuLag, e.presCnt, dPres, e.syncRef, dRef);
+        }
+
+        const double winSec = double(gq.QuadPart - winStartQpc) / (qpcMs * 1000.0);
+        if (winSec >= 2.0 && winFrames >= 30 && g_mfg.log) {
+            const double dxgiPresFps = (e.presCnt >= winStartPres) ? (double(e.presCnt - winStartPres) / winSec) : 0.0;
+            const double dxgiRefHz   = (e.syncRef >= winStartRef)  ? (double(e.syncRef - winStartRef)  / winSec) : 0.0;
+            g_mfg.log("[RDNA-MLFG] [GPU-SUMMARY] %.1fs (%llu f, %dx): avgGpuLag=%.2fms | genGpuDt min=%.2fms max=%.2fms clumped(<0.75ms)=%d/%d | DXGI scanout=%.1f pres/s, monitor=%.1f ref/s\n",
+                winSec, (unsigned long long)winFrames, e.mult, winSumGpuLag / (double)winFrames,
+                (winTotalGen > 0) ? winMinGpuDtGen : 0.0, winMaxGpuDtGen, winClumpedGen, winTotalGen,
+                dxgiPresFps, dxgiRefHz);
+            winStartQpc = gq.QuadPart;
+            winStartPres = e.presCnt;
+            winStartRef = e.syncRef;
+            winFrames = 0;
+            winSumGpuLag = 0.0;
+            winMinGpuDtGen = 999.0;
+            winMaxGpuDtGen = 0.0;
+            winClumpedGen = 0;
+            winTotalGen = 0;
+        }
+    }
+    return 0;
+}
+
+static void diagRecordPresent(IDXGISwapChain* sc, int kind, int mult) {
+    if (!g_mfg.pacingDiagEnabled || !g_mfg.presentDev || !g_mfg.presentQueue) return;
+    if (!g_mfg.diagGpuFence) {
+        if (FAILED(g_mfg.presentDev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_mfg.diagGpuFence)))) return;
+        g_mfg.diagGpuEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_mfg.diagGpuStop.store(false, std::memory_order_release);
+        g_mfg.diagGpuThread = CreateThread(nullptr, 0, diagGpuWatcherThread, nullptr, 0, nullptr);
+    }
+    const uint64_t fv = ++g_mfg.diagGpuFenceSeq;
+    g_mfg.presentQueue->Signal(g_mfg.diagGpuFence, fv);
+    LARGE_INTEGER cq{};
+    QueryPerformanceCounter(&cq);
+    DXGI_FRAME_STATISTICS fs{};
+    UINT pCnt = 0, sRef = 0;
+    int64_t sQpc = 0;
+    if (sc && SUCCEEDED(sc->GetFrameStatistics(&fs))) {
+        pCnt = fs.PresentCount;
+        sRef = fs.SyncRefreshCount;
+        sQpc = fs.SyncQPCTime.QuadPart;
+    }
+    const uint64_t wi = g_mfg.diagGpuWrite.load(std::memory_order_relaxed);
+    g_mfg.diagGpuRing[wi & (EngineState::DIAG_GPU_CAP - 1u)] = { fv, cq.QuadPart, kind, mult, pCnt, sRef, sQpc };
+    g_mfg.diagGpuWrite.store(wi + 1, std::memory_order_release);
+}
+
+static bool diagCaptureCenterPatch(ID3D12Resource* bb, int slot) {
+    if (!g_mfg.pacingDiagEnabled || !bb || slot < 0 || slot > 3 || !g_mfg.presentDev || !g_mfg.presentQueue) return false;
+    D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    DXGI_FORMAT fmt = hudFixStripSrgb(bd.Format);
+    if ((fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8A8_UNORM) || bd.Width < 128 || bd.Height < 128) return false;
+    if (!g_mfg.diagPixBuf) {
+        D3D12_HEAP_PROPERTIES rhp = { D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 4ULL * 64ULL * 256ULL;
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_mfg.presentDev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_mfg.diagPixBuf)))) {
+            return false;
+        }
+    }
+    uint32_t cmdSlot = 0;
+    ID3D12GraphicsCommandList* cl = beginPresentCmd(cmdSlot);
+    D3D12_RESOURCE_BARRIER b1{};
+    b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b1.Transition = { bb, 0, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    cl->ResourceBarrier(1, &b1);
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+    srcLoc.pResource = bb;
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource = g_mfg.diagPixBuf;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dstLoc.PlacedFootprint.Offset = (UINT64)slot * 64ULL * 256ULL;
+    dstLoc.PlacedFootprint.Footprint.Format = fmt;
+    dstLoc.PlacedFootprint.Footprint.Width = 64;
+    dstLoc.PlacedFootprint.Footprint.Height = 64;
+    dstLoc.PlacedFootprint.Footprint.Depth = 1;
+    dstLoc.PlacedFootprint.Footprint.RowPitch = 256;
+
+    UINT cx = (UINT)(bd.Width / 2ULL) - 32u;
+    UINT cy = (bd.Height / 2u) - 32u;
+    D3D12_BOX box = { cx, cy, 0, cx + 64u, cy + 64u, 1 };
+    cl->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
+
+    D3D12_RESOURCE_BARRIER b2{};
+    b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b2.Transition = { bb, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT };
+    cl->ResourceBarrier(1, &b2);
+
+    submitPresentCmdAsync(cmdSlot);
+    g_mfg.diagPixFenceVal = g_mfg.fenceVal;
+    return true;
+}
+
+static void diagMaybeFlushPixDiff() {
+    if (!g_mfg.pacingDiagEnabled || g_mfg.diagPixPhase != 3 || !g_mfg.diagPixBuf || !g_mfg.fence) return;
+    if (g_mfg.fence->GetCompletedValue() < g_mfg.diagPixFenceVal) return;
+    const uint8_t* ptr = nullptr;
+    D3D12_RANGE rr = { 0, 4ULL * 64ULL * 256ULL };
+    if (SUCCEEDED(g_mfg.diagPixBuf->Map(0, &rr, (void**)&ptr)) && ptr) {
+        auto calcDiff = [&](int sA, int sB, double& outMad, double& outChgPct) {
+            const uint8_t* a = ptr + (size_t)sA * 64u * 256u;
+            const uint8_t* b = ptr + (size_t)sB * 64u * 256u;
+            double sum = 0.0;
+            int chg = 0;
+            for (int i = 0; i < 64 * 64; ++i) {
+                int dr = abs((int)a[i * 4 + 0] - (int)b[i * 4 + 0]);
+                int dg = abs((int)a[i * 4 + 1] - (int)b[i * 4 + 1]);
+                int db = abs((int)a[i * 4 + 2] - (int)b[i * 4 + 2]);
+                sum += (double)(dr + dg + db) / 3.0;
+                if (dr > 2 || dg > 2 || db > 2) chg++;
+            }
+            outMad    = sum / (64.0 * 64.0);
+            outChgPct = (100.0 * (double)chg) / (64.0 * 64.0);
+        };
+        double madRR = 0, chgRR = 0;
+        double madRG0 = 0, chgRG0 = 0;
+        double madG0R = 0, chgG0R = 0;
+        double madG0G1 = 0, chgG0G1 = 0;
+        calcDiff(0, 3, madRR, chgRR);
+        calcDiff(0, 1, madRG0, chgRG0);
+        calcDiff(1, 3, madG0R, chgG0R);
+        if (g_mfg.diagPixHaveG1) calcDiff(1, 2, madG0G1, chgG0G1);
+        D3D12_RANGE wr = { 0, 0 };
+        g_mfg.diagPixBuf->Unmap(0, &wr);
+        if (g_mfg.log) {
+            if (g_mfg.diagPixHaveG1) {
+                g_mfg.log("[RDNA-MLFG] [PIX-DIFF] center 64x64 (%dx): Rprev->Rn=%.2f(%.0f%%) | Rprev->G0=%.2f(%.0f%%) | G0->Rn=%.2f(%.0f%%) | G0->G1=%.2f(%.0f%%)\n",
+                    g_mfg.diagPixMult, madRR, chgRR, madRG0, chgRG0, madG0R, chgG0R, madG0G1, chgG0G1);
+            } else {
+                g_mfg.log("[RDNA-MLFG] [PIX-DIFF] center 64x64 (%dx): Rprev->Rn=%.2f(%.0f%%) | Rprev->G0=%.2f(%.0f%%) | G0->Rn=%.2f(%.0f%%)\n",
+                    g_mfg.diagPixMult, madRR, chgRR, madRG0, chgRG0, madG0R, chgG0R);
+            }
+        }
+    }
+    g_mfg.diagPixPhase = 0;
+    g_mfg.diagPixHaveG1 = false;
+}
+
+// ============================================================================
 // Real DXGI SwapChain Present / Present1 / ResizeBuffers hooks (Present Thread)
 // ============================================================================
 static HRESULT handleRealPresent(
@@ -3639,9 +4201,17 @@ static HRESULT handleRealPresent(
             if (needOverlay) {
                 submitSubFrameBlitAsync(bb0, nullptr, D3D12_RESOURCE_STATE_COMMON, true, true);
             }
+            if (g_mfg.pacingDiagEnabled && g_mfg.diagPixPhase == 1) {
+                if (diagCaptureCenterPatch(bb0, 1)) {
+                    g_mfg.diagPixPhase = 2;
+                    g_mfg.diagPixHaveG1 = false;
+                    g_mfg.diagPixMult = mult;
+                }
+            }
             bb0->Release();
             bb0 = nullptr;
 
+            if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 1, mult);
             LARGE_INTEGER c0{}, c1{};
             QueryPerformanceCounter(&c0);
             HRESULT hr = presentSubFrame(subFlags);
@@ -3664,8 +4234,14 @@ static HRESULT handleRealPresent(
                 ID3D12Resource* bbE = nullptr;
                 if (SUCCEEDED(sc4->GetBuffer(idxE, IID_PPV_ARGS(&bbE))) && bbE) {
                     submitSubFrameBlitAsync(bbE, g_mfg.extraRing[ent.ringSlot][e], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                    if (g_mfg.pacingDiagEnabled && e == 0 && g_mfg.diagPixPhase == 2) {
+                        if (diagCaptureCenterPatch(bbE, 2)) {
+                            g_mfg.diagPixHaveG1 = true;
+                        }
+                    }
                     bbE->Release();
                     if (al2Ext) markAmdAntiLag2Ext(al2Ext, true); // INTERPOLATED (0x0C) ONLY — AMD handles single REAL (0x04) on R_n!
+                    if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
                     QueryPerformanceCounter(&c0);
                     hr = presentSubFrame(subFlags);
                     QueryPerformanceCounter(&c1);
@@ -3712,15 +4288,48 @@ static HRESULT handleRealPresent(
     g_mfg.haveRealTarget = false;
 
     // Draw overlay if open (Home menu / F8 badge / toast) — non-blocking!
-    if (needOverlay && g_mfg.presentQueue && sc4) {
+    if ((needOverlay || g_mfg.pacingDiagEnabled) && g_mfg.presentQueue && sc4) {
+        if (g_mfg.pacingDiagEnabled) diagMaybeFlushPixDiff();
         UINT idx = sc4->GetCurrentBackBufferIndex();
         ID3D12Resource* bb = nullptr;
         if (SUCCEEDED(sc4->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb && ensurePresentCmd(bb)) {
-            submitSubFrameBlitAsync(bb, nullptr, D3D12_RESOURCE_STATE_COMMON, true, fgActive);
+            if (needOverlay) {
+                submitSubFrameBlitAsync(bb, nullptr, D3D12_RESOURCE_STATE_COMMON, true, fgActive);
+            }
+            if (g_mfg.pacingDiagEnabled && fgActive) {
+                if (!ent.isGenerated) {
+                    g_mfg.diagPixCounter++;
+                    if (g_mfg.diagPixPhase == 2) {
+                        if (diagCaptureCenterPatch(bb, 3)) {
+                            g_mfg.diagPixPhase = 3;
+                        } else {
+                            g_mfg.diagPixPhase = 0;
+                        }
+                    } else if (g_mfg.diagPixPhase == 0 && g_mfg.diagPixCounter >= g_mfg.diagPixNextBurst) {
+                        g_mfg.diagPixNextBurst = g_mfg.diagPixCounter + 120ULL;
+                        if (diagCaptureCenterPatch(bb, 0)) {
+                            g_mfg.diagPixPhase = 1;
+                            g_mfg.diagPixHaveG1 = false;
+                            g_mfg.diagPixMult = ent.mult;
+                        }
+                    }
+                } else if (g_mfg.diagPixPhase == 1) {
+                    // 2X generated frame arrives in CASE 2
+                    if (diagCaptureCenterPatch(bb, 1)) {
+                        g_mfg.diagPixPhase = 2;
+                        g_mfg.diagPixHaveG1 = false;
+                        g_mfg.diagPixMult = ent.mult;
+                    }
+                }
+            }
             bb->Release();
         } else if (bb) {
             bb->Release();
         }
+    }
+
+    if (g_mfg.pacingDiagEnabled && fgActive) {
+        diagRecordPresent(sc, ent.isGenerated ? 1 : 0, ent.mult);
     }
 
     LARGE_INTEGER r0{}, r1{};

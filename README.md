@@ -10,7 +10,7 @@
 **NoExcuse** (`noexcuse-fg`) is a source-available DirectX 12 wrapper and Multi-Frame Generation engine (`DFG`, `2×`–`6×`) for AMD FidelityFX FSR 4.0.2 MLFG, built without requiring OptiScaler. It targets single-player PC gamers using AMD RDNA 4, RDNA 3/3.5, and RDNA 2 GPUs on Windows 10 or Windows 11. To use it, you need the release archive (`amd_fidelityfx_framegeneration_dx12.dll`, `~2.6 MB`) and your own user-supplied official AMD FSR 4.0.2 DLL.
 
 > [!NOTE]
-> **`NoExcuse v1.5.5.3` Released:** Sets **`FAST 75%` (`RDNA2Int8=3`, auto `75%` ≤1440p / `50%` at 4K)** as the new default RDNA 2 profile (RDNA 3/4 remain 100% `NATIVE`), fixes `FLT_MAX` `SDR max nits` formatting in session benchmark reports (verified live in *Resident Evil Requiem* HDR10 PQ), and carries all `v1.5.5.2` RDNA 2 DP4A INT8 upgrades (`QUALITY`: `19/78 → 47/78` INT8 passes; `BALANCED`: **`+5.24 dB` SDR / `+2.37 dB` Night / `+2.28 dB` HDR**). Zero shader pack rebuild when upgrading from `v1.5.5.2` (automatic ~20 s refresh from `v1.5.5.1` or earlier on RDNA 2/3/3.5; RDNA 4 remains zero shader packs). Download from [Releases](https://github.com/versodv/noexcuse-fg/releases).
+> **`NoExcuse v1.5.5.4` Released:** Introduces fused 1-dispatch `pass190_multi` & `HUD-FIX`, improved `3×–6×` camera-pan disocclusion/ghosting guard, automatic broken/all-black `HUDLess` protection (`DisableHudless=0/auto`, fixing *Cyberpunk 2077* static-copy frames), `10%` Base-Preserving DFG with Async/RT anti-ping-pong calibration, 4K `FAST` flicker fix, Active-FG `VSync=1` bypass & UE5 1:1 FIFO sync, framed `MODE` pills + RDNA 2 live `RES` row, `Enter`-only menu selection, INI-configurable `MenuKey`, and a persistent 1-line **`PageUp`** FPS + `MLFG MS` counter. Zero shader pack rebuild when upgrading from `v1.5.5.2` / `v1.5.5.3` (automatic ~20 s refresh from `v1.5.5.1` or earlier on RDNA 2/3/3.5; RDNA 4 remains zero shader packs). Download from [Releases](https://github.com/versodv/noexcuse-fg/releases).
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** This project uses DLL proxying, DirectX 12 PSO/SwapChain hooking, and runtime in-memory patching. Do not use it in online or multiplayer games protected by anti-cheat software (Easy Anti-Cheat, BattlEye, Ricochet, Vanguard, VAC, etc.), as it may trigger detection and result in a permanent account ban.
@@ -77,7 +77,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 ## Quick Installation (No Compiler Required)
 
-1. Download the latest release archive (`noexcuse-fg-v1.5.5.3-release.zip`) from [Releases](https://github.com/versodv/noexcuse-fg/releases) and extract it to a folder such as `C:\NoExcuse\`.
+1. Download the latest release archive (`noexcuse-fg-v1.5.5.4-release.zip`) from [Releases](https://github.com/versodv/noexcuse-fg/releases) and extract it to a folder such as `C:\NoExcuse\`.
 2. Double-click `install_game.bat` (or drag your game folder onto it):
    - **Step 1 (Automatic once per PC):** Checks your GPU and `%LOCALAPPDATA%\RDNA3-MLFG\` cache. On **RDNA 4 (RX 9000)**, shader compilation is skipped automatically. On **RDNA 3/3.5 & RDNA 2**, existing `v1.5.5.2` shader packs are reused automatically (`v1.5.5.1` and earlier trigger an automatic one-time ~20 s pack refresh to `v1.5.5.2`); on a fresh PC, it scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) for your official AMD FSR 4.0.2 (`~28.3 MB`) DLL, or shows a guided prompt to select a local `.dll` / AMD SDK `.zip` or open AMD's official FidelityFX SDK page in your browser, then builds the local shader packs automatically. *(You can also run `setup_shaders.bat` manually at any time.)*
    - **Step 2:** Select your game folder. The installer backs up original DLLs to `.dll.old` and installs the proxy DLL plus `rdna3_mlfg.ini`. Run `install_game.ps1 -Uninstall` to restore.
@@ -87,7 +87,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for RX 7800 XT 1440p measurements c
 
 ### RDNA 2 Precision / Speed Profiles (`v1.5.5` — Zero-Restart Live Hot-Swap)
 
-RDNA 4 *(tested on RX 9070 XT — works, no logs yet)* and RDNA 3/3.5 run in **`NATIVE`** hardware mode *(optional power-user `NeuralScale=75/50` `.ini` override is available for RDNA 3/3.5 APUs)*. On **RDNA 2 (RX 6000)**, you can switch across all four profiles — and sub-toggle `FAST` between **`75%`** and **`50%`** (`[Enter/Space]` while `FAST` is focused) — **live in-game without restarting** from the top-right button in `[Home]` (or `RDNA2Int8=0/1/2/3` + `NeuralScale=0/75/50` in `rdna3_mlfg.ini`):
+RDNA 4 *(tested on RX 9070 XT — works, no logs yet)* and RDNA 3/3.5 run in **`NATIVE`** hardware mode *(optional power-user `NeuralScale=75/50` `.ini` override is available for RDNA 3/3.5 APUs)*. On **RDNA 2 (RX 6000)**, you can switch across all four profiles — and sub-toggle `FAST` between **`75%`** and **`50%`** (`[Enter]` or dedicated `RES` row in the menu) — **live in-game without restarting** (or via `RDNA2Int8=0/1/2/3` + `NeuralScale=0/75/50` in `rdna3_mlfg.ini`):
 
 | Profile (`RDNA2Int8`) | Backend | 4-Scene OutRGB PSNR vs. RDNA 3 (`v1.5.5.2`, 1440p) | RX 6800 1440p (`v1.5.4–v1.5.5` baseline) — `2×` MLFG | RX 6800 1440p (`v1.5.4–v1.5.5` baseline) — `4×` / `6×` / `DFG` |
 | :--- | :--- | :---: | :---: | :---: |
@@ -149,13 +149,13 @@ Only configurations backed by evidence in this repository and its benchmark/veri
 
 | Key | Action |
 | :--- | :--- |
-| `Home` | Show or hide the overlay menu |
-| `↑` / `↓` | Select menu row (`MODE`, `VRR CAP`, `DFG TARGET`, bottom-right `COLLECT LOG`, or top-right `NATIVE / QUALITY / BALANCED / FAST` profile button) |
-| `←` / `→` | Switch mode (`DFG / 2×–6×`), switch RDNA 2 profile live (`NATIVE / QUALITY / BALANCED / FAST`), or adjust manual Hz / target FPS (`Shift` for coarse step) |
-| `Space` / `Enter` / Left-Click | Cycle `VRR CAP`, toggle `DFG TARGET`, run `COLLECT LOG [ENTER]` (disabled if `Telemetry=0`), or on top-right profile button: `[Enter/Space]` sub-toggles **`FAST 75% ↔ 50%`** live when `FAST` is active; left-click cycles all profiles + `FAST 75% / 50%` live with zero restart |
+| `Home` *(configurable via `MenuKey`)* | Show or hide the overlay menu (`MenuKey=Home` in `rdna3_mlfg.ini` supports `Insert`, `End`, `F1`–`F12`, `Numpad0`–`9`, `Tilde`, or VK code) |
+| `↑` / `↓` | Select menu row (`MODE`, `VRR CAP`, `DFG TARGET`, RDNA 2 `RES`, or bottom-right `COLLECT LOG`) |
+| `←` / `→` | Switch mode (`DFG / 2×–6×`), switch RDNA 2 `RES` (`100% / 75% / 50%`) live, or adjust manual Hz / target FPS (`Shift` for coarse step) |
+| `Enter` / Left-Click | Cycle `VRR CAP`, toggle `DFG TARGET`, cycle RDNA 2 `RES`, or run `COLLECT LOG [ENTER]` (disabled if `Telemetry=0`); `Space` stays unbound so it passes straight to the game |
 | `1–6` / `0–9` / `Backspace` | Pick `DFG / 2×–6×` on `MODE`, or type exact manual Hz (`30–600`) / DFG target FPS (`40–600`) |
 | `F12` / `F9–F11` / `Shift+F10–F11` | Global mode shortcuts (`F12`=DFG, `F9`=2×, `F10`=3×, `F11`=4×, `Shift+F10`=5×, `Shift+F11`=6×) |
-| `F8` | Toggle compact status badge |
+| `PageUp` / `F8` | Toggle persistent compact 1-line FPS HUD (`Multiplier | Base->Out FPS | MLFG ms`; configurable via `FpsCounterKey` & `FpsCounter=1`) |
 | `F7` | Start/stop benchmark capture (`FG=OFF`, `2×–6×`, `DFG`); writes `rdna_mlfg_bench_<YYYYMMDD_HHMMSS>.csv` & `_report.txt` next to the game `.exe` and in `%LOCALAPPDATA%\RDNA3-MLFG\` (plus `rdna_mlfg_benchmark_report.txt` on exit) |
 
 > When reporting an issue, attach the file generated via **Home -> COLLECT LOG** (*Sorun bildirirken Home -> COLLECT LOG ile oluşan dosyayı ekleyin*).

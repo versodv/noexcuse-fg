@@ -1,7 +1,7 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 4,0,2,4558
+ FILEVERSION 4,0,2,4560
  PRODUCTVERSION 4,0,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "versodv\0"
             VALUE "FileDescription", "NoExcuse - ML Frame Generation (2x-6x) for RDNA 4, 3, and 2\0"
-            VALUE "FileVersion", "4.0.2.4558\0"
+            VALUE "FileVersion", "4.0.2.4560\0"
             VALUE "InternalName", "amd_fidelityfx_framegeneration_dx12.dll\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 versodv - All Rights Reserved (Source-Available)\0"
             VALUE "OriginalFilename", "amd_fidelityfx_framegeneration_dx12.dll\0"
             VALUE "ProductName", "NoExcuse (noexcuse-fg)\0"
-            VALUE "ProductVersion", "1.5.5.4-preview.4\0"
+            VALUE "ProductVersion", "1.5.5.4\0"
         END
     END
     BLOCK "VarFileInfo"

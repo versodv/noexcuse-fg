@@ -1,16 +1,21 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Active-FG VSync Bypass, UE5 FIFO 1:1 Sync & Base-Preserving DFG
+# NoExcuse __TAG__ (`noexcuse-fg`) — Fused 1-Dispatch MFG, 10% Base-Preserving DFG, Auto-HUDLess Guard & Overlay Overhaul
 
 > [!NOTE]
-> **Preview Release (`__TAG__`):** Adds verified UE5 / forced-VSync game fixes on top of `v1.5.5.4-preview.1`:
-> - **Active-FG `VSync=1` Bypass:** For titles that force `Present(SyncInterval=1)` while Frame Generation is enabled (e.g. *Mafia: The Old Country* with `bUseVSync=True`), automatically converts `si=1 → 0` with safe `DXGI_PRESENT_ALLOW_TEARING` fallback while FG is active (`FG=OFF` and `si=0` games stay completely untouched).
-> - **1:1 Lock-Step FIFO Sync (`UE5` / Menu-Warmup Fix):** Strips stale `FG=OFF` / warmup entries from `presentQueueFifo` on FG resume and caps queue depth in whole `{G, R}` pairs matching AMD's 2-frame queue — eliminating backwards-frame judder (`fifo=5/6 → fifo=2/3`) in `3x–6x` modes on UE5 titles.
-> - **SwapChain Cleanup Hardening:** Resets `fenceVal=0` and detaches `[Home]` input hooks cleanly inside `releaseAllPresentObjects()`.
-> - **Verified Live (*Mafia: The Old Country* HDR10 PQ `VSync=1` + *Crimson Desert* SDR, RX 7800 XT 1440p):**
->   - *Mafia 4:* `DFG AUTO 46.3 → 231.6 FPS (0.23 ms jitter, 92–96% GPU)` · `4X 51.7–53.4 → 207–213.6 FPS (0.31 ms, 96% GPU)` · `3X 54.3 → 160.1 FPS (95% GPU)` — zero stutter.
->   - *Crimson Desert:* Zero regression (`2X–6X` `0.24–0.34 ms` jitter, `90–98% GPU`).
-> - **Includes everything from `v1.5.5.4-preview.1`:** Base-Preserving DFG (`15%` Base FPS guard & smooth Step-Down), Pacer self-throttling ratchet fix & instant VRR ceiling switching, `[Home]` arrow-key-only input lock (`BlockInputInMenu=1`), and 1-click English installer + `uninstall_game.bat`.
-> **Upgrading from `v1.5.5.2` / `v1.5.5.3` / `preview.1`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
-> **Upgrading from `v1.5.5.1` or earlier:** Running **`install_game.bat`** (or `setup_shaders.bat`) automatically refreshes local shader packs to `v1.5.5.2` (~20 s) on RDNA 2/3/3.5; RDNA 4 continues with zero shader packs.
+> **Stable Release (`__TAG__`):** Consolidates and hardens all `preview.1`–`preview.5` upgrades into a verified stable release for RDNA 4, RDNA 3/3.5, and RDNA 2:
+> - **Fused 1-Dispatch `pass190_multi` & Fused `HUD-FIX`:** Generates all `3×`–`6×` extra sub-frames in a single compute dispatch (`ZERO CopyResource`, `alloca=0`) with `_SRGB` view stripping and GPU-drained descriptor updates on live multiplier switches.
+> - **Improved `3×–6×` Camera-Pan Disocclusion Guard:** Motion-direction-agnostic `(vC, vOther)` arbitration, photometric overlap checks, resolution-proportional probing, Endpoint Occlusion Guard, and scRGB FP16 highlight protection reduce character-around ghosting and smearing during fast pans.
+> - **Automatic Broken/All-Black `HUDLess` Guard (`DisableHudless=0/auto`):** Automatically detects games delivering an all-black `HUDLessColor` texture (e.g. *Cyberpunk 2077* FSR 4 FG where stock `2×` and `3×–6×` were forced to copy static frames) and switches seamlessly to `presentColor` for true MLFG interpolation — zero overhead on healthy `HUDLess` games after the first check.
+> - **10% Base-Preserving DFG + Async/RT Anti-Ping-Pong:** Protects real Base FPS within `10%` (`0.90` Step-UP / `0.83` Step-DOWN, `7%` hysteresis) and calibrates peak GPU utilization under VRR cap (`dfgPeakBusyGpuUtil`), preventing unnecessary Base FPS drops and `3× ↔ 4×` oscillation in Async Compute / RT titles.
+> - **4K `FAST` Flicker Fix & Live Hot-Swap Hardening:** Fixes 4K `FAST 50%/75%` bottom-of-screen flicker across all 88 1D border-zeroer passes (`kDispRules`), fixes live hot-swap PSO priority order, and eliminates false `ratchetUnwind` pacing sawtooths.
+> - **Active-FG `VSync=1` Bypass & UE5 1:1 Lock-Step FIFO Sync:** Automatically bypasses forced `SyncInterval=1` while FG is active (e.g. *Mafia: The Old Country*) and trims stale `FG=OFF`/warmup FIFO entries in whole `{G, R}` pairs.
+> - **Overlay & Hotkey Upgrades:**
+>   - **Framed `MODE` Pills & Dedicated RDNA 2 Live `RES` Row (`[100%] [75%] [50%]`)** with direct mouse & keyboard control.
+>   - **`Enter`-Only Selection:** `Space` no longer triggers menu selections/toggles (stays free for in-game jump/actions).
+>   - **Configurable Menu Hotkey (`MenuKey` in `rdna3_mlfg.ini`):** Change `Home` to `Insert`, `End`, `F1`–`F12`, `Numpad0`–`9`, `Tilde`, or any VK code.
+>   - **Persistent 1-Line FPS + `MLFG MS` Counter (`PageUp` / `F8`):** Compact always-on bar showing `Multiplier | Base->Out FPS | MLFG ms` (configurable via `FpsCounterKey` & `FpsCounter=1`).
+>   - **Arrow-Key-Only Input Lock (`BlockInputInMenu=1`)** and 1-click English `install_game.bat` + `uninstall_game.bat`.
+> - **Upgrading from `v1.5.5.2` / `v1.5.5.3` / `v1.5.5.4-preview.*`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
+> - **Upgrading from `v1.5.5.1` or earlier:** Running **`install_game.bat`** (or `setup_shaders.bat`) automatically refreshes local shader packs (~20 s) on RDNA 2/3/3.5; RDNA 4 continues with zero shader packs.
 
 > [!CAUTION]
 > **Single-Player Only — Anti-Cheat Warning:** Do NOT use this project in online or multiplayer games protected by Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.).
@@ -23,7 +28,7 @@
 ### 1. Zero-Restart Live Profile & Scale Hot-Swapping on RDNA 2
 - **Switch Profiles Live In-Game (`0` Restarts):** Press `Home` → `↑` to focus the top-right profile button on RDNA 2:
   - **`←` / `→`** switches live across **`NATIVE` · `QUALITY` · `BALANCED` · `FAST`** on the very next frame and saves immediately to `rdna3_mlfg.ini`.
-  - **`Enter` / `Space`** while on **`FAST`** live-toggles between **`FAST 75%`** and **`FAST 50%`** (`NeuralScale=75/50`).
+  - **`Enter`** while on **`FAST`** live-toggles between **`FAST 75%`** and **`FAST 50%`** (`NeuralScale=75/50`).
   - **Left-Click** cycles all 5 states (`NATIVE → QUALITY → BALANCED → FAST 75% → FAST 50%`) live.
 - **Lazy, Zero-Overhead Architecture:**
   - **Lazy Multi-Profile PSO Cache:** Only the active profile's PSOs are compiled at startup (`0 MB` extra startup RAM). First switch to another profile takes `~5.3–7.0 ms` from the driver shader cache; every subsequent switch is **`0.0 ms`**.
@@ -120,7 +125,7 @@
 2. Double-click **`install_game.bat`** (or drag & drop your game folder onto it):
    - **Step 1 (Automatic once per PC):** Existing `v1.5.5.2` shader packs are reused automatically (`v1.5.5.1` and earlier trigger an automatic one-time ~20 s refresh). On fresh PCs, skips shader compilation on **RDNA 4**, and auto-scans Steam, Epic Games, GOG, XboxGames, and Downloads/Desktop (`.dll` & AMD SDK `.zip`) on **RDNA 3/3.5 & RDNA 2**.
    - **Step 2:** Select your game folder to install the proxy DLL and `rdna3_mlfg.ini`.
-3. Launch the game, enable FSR Frame Generation, and press **`Home`** to configure `DFG / 2×–6×`, `VRR CAP`, or switch **`NATIVE / QUALITY / BALANCED / FAST [75% ↔ 50%]`** live on RDNA 2 with zero restart!
+3. Launch the game, enable FSR Frame Generation, and press **`Home`** *(configurable via `MenuKey` in `rdna3_mlfg.ini`)* to configure `DFG / 2×–6×`, `VRR CAP`, or switch RDNA 2 resolution profiles live — and press **`PageUp`** anytime to toggle the persistent 1-line FPS + `MLFG MS` counter!
 
 ## Checksums (SHA-256) & VirusTotal
 ```text
