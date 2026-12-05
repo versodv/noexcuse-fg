@@ -241,19 +241,22 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
         float2 splat1Dim = float2(s1W, s1H);
 
         float2 bestUvM = uv;
-        float2 minVel = float2(0.0f, 0.0f);
+        float2 vBg     = float2(0.0f, 0.0f);
+        float2 vCenter = float2(0.0f, 0.0f);
         bool   useBgFallback = false;
         bool   smoothWave = true;
+        float  probePx = clamp(imgDim.x * 0.008f, 14.0f, 36.0f);
 
         if (abs(DELTA_T) >= 1e-5f) {
             float2 vC = fastVel(uv, flowScale, flowMinU, flowMaxU);
+            vCenter = vC;
             float2 vProbe = vC;
             uint lane = WaveGetLaneIndex();
             if (lane < 4u) {
-                float2 off = (lane == 0u) ? float2( 14.0f,   0.0f)
-                           : (lane == 1u) ? float2(-14.0f,   0.0f)
-                           : (lane == 2u) ? float2(  0.0f,  14.0f)
-                                          : float2(  0.0f, -14.0f);
+                float2 off = (lane == 0u) ? float2( probePx,     0.0f)
+                           : (lane == 1u) ? float2(-probePx,     0.0f)
+                           : (lane == 2u) ? float2(    0.0f,  probePx)
+                                          : float2(    0.0f, -probePx);
                 vProbe = fastVel(uv + off * invImgDim, flowScale, flowMinU, flowMaxU);
             }
             float2 wMin = min(WaveActiveMin(vC), WaveActiveMin(vProbe));
@@ -263,35 +266,84 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
             [branch]
             if (dot(wSpan, wSpan) < 4.0f) {
                 bestUvM = clamp(uv + DELTA_T * vC, generationRectMinUV, generationRectMaxUV);
+                vBg = vC;
             } else {
                 smoothWave = false;
-                float2 vR = fastVel(uv + float2( 14.0f,   0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
-                float2 vL = fastVel(uv + float2(-14.0f,   0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
-                float2 vD = fastVel(uv + float2(  0.0f,  14.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
-                float2 vU = fastVel(uv + float2(  0.0f, -14.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
+                float2 vR = fastVel(uv + float2( probePx,     0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
+                float2 vL = fastVel(uv + float2(-probePx,     0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
+                float2 vD = fastVel(uv + float2(    0.0f,  probePx) * invImgDim, flowScale, flowMinU, flowMaxU);
+                float2 vU = fastVel(uv + float2(    0.0f, -probePx) * invImgDim, flowScale, flowMinU, flowMaxU);
 
-                float2 vMax = vC; float maxSq = dot(vC, vC);
-                float2 vMin = vC; float minSq = maxSq;
-                float sq;
-                sq = dot(vR, vR); if (sq > maxSq) { maxSq = sq; vMax = vR; } if (sq < minSq) { minSq = sq; vMin = vR; }
-                sq = dot(vL, vL); if (sq > maxSq) { maxSq = sq; vMax = vL; } if (sq < minSq) { minSq = sq; vMin = vL; }
-                sq = dot(vD, vD); if (sq > maxSq) { maxSq = sq; vMax = vD; } if (sq < minSq) { minSq = sq; vMin = vD; }
-                sq = dot(vU, vU); if (sq > maxSq) { maxSq = sq; vMax = vU; } if (sq < minSq) { minSq = sq; vMin = vU; }
-                minVel = vMin;
+                // Motion-direction-agnostic neighbor mode (no vMax=FG / vMin=BG fallacy on camera pans!)
+                float2 vOther = vC;
+                float  maxDiffSq = 0.0f;
+                float2 dVec; float dSq;
+                dVec = (vR - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vR; }
+                dVec = (vL - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vL; }
+                dVec = (vD - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vD; }
+                dVec = (vU - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vU; }
 
-                float2 gradVec = (vMax - vMin) * imgDim;
                 bestUvM = clamp(uv + DELTA_T * vC, generationRectMinUV, generationRectMaxUV);
-                if (dot(gradVec, gradVec) >= 4.0f) {
-                    float2 pFg = clamp(uv + DELTA_T * vMax, generationRectMinUV, generationRectMaxUV);
-                    float2 vFg = fastVel(pFg, flowScale, flowMinU, flowMaxU);
-                    float errFg = length(((pFg - DELTA_T * vFg) - uv) * imgDim);
-                    if (errFg < 2.0f) {
-                        bestUvM = pFg;
-                    } else {
-                        float2 vBk = fastVel(bestUvM, flowScale, flowMinU, flowMaxU);
-                        float errBk = length(((bestUvM - DELTA_T * vBk) - uv) * imgDim);
-                        useBgFallback = (errBk > 2.0f);
+                vBg = vC;
+                if (maxDiffSq >= 9.0f) {
+                    float2 vpC = fastVel(bestUvM, flowScale, flowMinU, flowMaxU);
+                    bool hitC = (length(((bestUvM - DELTA_T * vpC) - uv) * imgDim) < 2.5f);
+                    float2 pO = clamp(uv + DELTA_T * vOther, generationRectMinUV, generationRectMaxUV);
+                    float2 vpO = fastVel(pO, flowScale, flowMinU, flowMaxU);
+                    bool hitO = (length(((pO - DELTA_T * vpO) - uv) * imgDim) < 2.5f);
+                    if (hitC && hitO) {
+                        const float3 kLum = float3(0.299f, 0.587f, 0.114f);
+                        float3 c0C = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        float3 c1C = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        float3 c0O = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * vOther, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        float3 c1O = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * vOther, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        float photoC = abs(dot(kLum, c0C - c1C));
+                        float photoO = abs(dot(kLum, c0O - c1O));
+                        if (photoO + 0.015f < photoC) bestUvM = pO;
+                    } else if (hitO) {
+                        bestUvM = pO;
+                    } else if (!hitC) {
+                        useBgFallback = true;
+                        int2 sc0u = clamp(int2(uv * splat0Dim - 0.5f * (splat0Dim * invImgDim)), int2(0, 0), int2(splat0Dim) - 1);
+                        int2 sc1u = clamp(int2(uv * splat1Dim - 0.5f * (splat1Dim * invImgDim)), int2(0, 0), int2(splat1Dim) - 1);
+                        uint2 rs0u = r_input_packed_splatted0to05.Load(int3(sc0u, 0));
+                        uint2 rs1u = r_input_packed_splatted1to05.Load(int3(sc1u, 0));
+                        bool bothU = (rs0u.x != 2080340991u && rs0u.y >= 1u) && (rs1u.x != 2080340991u && rs1u.y >= 1u);
+                        bool cIsOcc = bothU;
+                        if (bothU) {
+                            const float3 kLum = float3(0.299f, 0.587f, 0.114f);
+                            float3 ca = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            float3 cb = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            cIsOcc = (abs(dot(kLum, ca - cb)) < 0.08f);
+                        }
+                        vBg = cIsOcc ? vOther : vC;
                     }
+                }
+            }
+        }
+
+        // Endpoint Occlusion Guard for t != 0.50: suppress occluded frame weight in asymmetric disocclusion halos
+        float k0 = 1.0f;
+        float k1 = 1.0f;
+        float2 uvGuard0 = uv;
+        float2 uvGuard1 = uv;
+        if (abs(DELTA_T) > 0.02f && !useBgFallback) {
+            float2 vRef = smoothWave ? vCenter : fastVel(bestUvM, flowScale, flowMinU, flowMaxU);
+            float  vRefLen = length(vRef * imgDim);
+            if (WaveActiveAnyTrue(vRefLen > 6.0f)) {
+                uvGuard0 = clamp(uv - TARGET_T * vRef, generationRectMinUV, generationRectMaxUV);
+                uvGuard1 = clamp(uv + (1.0f - TARGET_T) * vRef, generationRectMinUV, generationRectMaxUV);
+                if (vRefLen > 6.0f) {
+                    float2 vf0 = fastVel(uvGuard0, flowScale, flowMinU, flowMaxU);
+                    float2 vf1 = fastVel(uvGuard1, flowScale, flowMinU, flowMaxU);
+                    float m0 = length((vf0 - vRef) * imgDim);
+                    float m1 = length((vf1 - vRef) * imgDim);
+                    float thrHi = max(6.0f, vRefLen * 0.45f);
+                    float thrLo = max(3.0f, vRefLen * 0.22f);
+                    float occ0 = smoothstep(thrLo, thrHi, m0) * (1.0f - smoothstep(thrLo, thrHi, m1));
+                    float occ1 = smoothstep(thrLo, thrHi, m1) * (1.0f - smoothstep(thrLo, thrHi, m0));
+                    k0 = 1.0f - occ0;
+                    k1 = 1.0f - occ1;
                 }
             }
         }
@@ -343,12 +395,12 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
             float b1 = lerp(SCALE_0, SCALE_1, v0Valid);
             float mw0 = w03.x * b0;
             float mw1 = w03.y * b1;
-            float ws0 = mw0 * (1.0f - v1Valid) + mw1 * v0Valid;
-            float ws1 = mw0 * v1Valid + mw1 * (1.0f - v0Valid);
+            float ws0 = (mw0 * (1.0f - v1Valid) + mw1 * v0Valid) * k0;
+            float ws1 = (mw0 * v1Valid + mw1 * (1.0f - v0Valid)) * k1;
 
             if (ws0 > 1e-4f) accumRgb += ws0 * r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
             if (ws1 > 1e-4f) accumRgb += ws1 * r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
-            sumW += mw0 + mw1;
+            sumW += ws0 + ws1;
         }
 
         if (abs(DELTA_T) < 1e-5f) {
@@ -369,31 +421,47 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
             float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM, flowScale, flowMinU, flowMaxU);
             float2 vFlow = flow1 - flow0;
             if (w03.z > 1e-4f) {
-                float mw2 = w03.z * SCALE_1;
-                accumRgb += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                sumW += mw2;
+                float mw2 = w03.z * SCALE_1 * k0;
+                if (mw2 > 1e-4f) {
+                    accumRgb += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    sumW += mw2;
+                }
             }
             if (w03.w > 1e-4f) {
-                float mw3 = w03.w * SCALE_0;
-                accumRgb += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                sumW += mw3;
+                float mw3 = w03.w * SCALE_0 * k1;
+                if (mw3 > 1e-4f) {
+                    accumRgb += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    sumW += mw3;
+                }
             }
         }
 
         if (w4 > 1e-4f) {
-            float3 raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
-            float3 raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
-            accumRgb += w4 * lerp(raw0, raw1, TARGET_T);
-            sumW += w4;
+            float w4Eff = w4 * min(k0, k1);
+            if (w4Eff > 1e-4f) {
+                float3 raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
+                float3 raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+                accumRgb += w4Eff * lerp(raw0, raw1, TARGET_T);
+                sumW += w4Eff;
+            }
         }
 
-        float3 synthRgb = accumRgb * ((sumW > 1e-5f) ? rcp(sumW) : 1.0f);
+        float3 synthRgb = (sumW > 1e-3f)
+            ? (accumRgb * rcp(sumW))
+            : ((k1 >= k0) ? r_input_rgb1.SampleLevel(g_sampler_linear, uvGuard1, 0.0f).rgb
+                          : r_input_rgb0.SampleLevel(g_sampler_linear, uvGuard0, 0.0f).rgb);
 
         if (abs(DELTA_T) >= 1e-5f && useBgFallback) {
-            float3 bgFallback = (TARGET_T < 0.5f)
-                ? r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * minVel, generationRectMinUV, generationRectMaxUV), 0.0f).rgb
-                : r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * minVel, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-            synthRgb = bgFallback;
+            float2 uB0 = clamp(uv - TARGET_T * vBg, generationRectMinUV, generationRectMaxUV);
+            float2 uB1 = clamp(uv + (1.0f - TARGET_T) * vBg, generationRectMinUV, generationRectMaxUV);
+            float eB0 = length((fastVel(uB0, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
+            float eB1 = length((fastVel(uB1, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
+            bool pickF1 = (TARGET_T >= 0.5f);
+            if (eB0 > eB1 + 4.0f) pickF1 = true;
+            else if (eB1 > eB0 + 4.0f) pickF1 = false;
+            synthRgb = pickF1
+                ? r_input_rgb1.SampleLevel(g_sampler_linear, uB1, 0.0f).rgb
+                : r_input_rgb0.SampleLevel(g_sampler_linear, uB0, 0.0f).rgb;
         }
 
         outRgb = (hudPack.a > 0.001h) ? lerp(synthRgb, (float3)hudPack.rgb, (float)hudPack.a) : synthRgb;
@@ -669,15 +737,16 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
     float2 splat0Dim = float2(s0W, s0H);
     float2 splat1Dim = float2(s1W, s1H);
 
-    // 2. Wave-Cooperative Motion Smoothness Check (NO maxVelSq cap -> smooth fast pans stay on Path A!)
+    // 2. Wave-Cooperative Motion Smoothness Check (resolution-proportional halo radius, ZERO maxVelSq cap!)
+    float  probePx = clamp(imgDim.x * 0.008f, 14.0f, 36.0f);
     float2 vC = fastVel(uv, flowScale, flowMinU, flowMaxU);
     float2 vProbe = vC;
     uint lane = WaveGetLaneIndex();
     if (lane < 4u) {
-        float2 off = (lane == 0u) ? float2( 14.0f,   0.0f)
-                   : (lane == 1u) ? float2(-14.0f,   0.0f)
-                   : (lane == 2u) ? float2(  0.0f,  14.0f)
-                                  : float2(  0.0f, -14.0f);
+        float2 off = (lane == 0u) ? float2( probePx,     0.0f)
+                   : (lane == 1u) ? float2(-probePx,     0.0f)
+                   : (lane == 2u) ? float2(    0.0f,  probePx)
+                                  : float2(    0.0f, -probePx);
         vProbe = fastVel(uv + off * invImgDim, flowScale, flowMinU, flowMaxU);
     }
     float2 wMin = min(WaveActiveMin(vC), WaveActiveMin(vProbe));
@@ -734,6 +803,11 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         }
         float2 vSplat = splat0 - splat1;
         float2 vFlow  = flow1 - flow0;
+        float2 vWarpBase = (needSplat && bothSplat) ? vSplat : (needFlow ? vFlow : vC);
+        float  vRefLen = length(vC * imgDim);
+        float  thrHi = max(6.0f, vRefLen * 0.45f);
+        float  thrLo = max(3.0f, vRefLen * 0.22f);
+        bool   fastPanWave = WaveActiveAnyTrue(vRefLen > 6.0f);
 
         [loop]
         for (int i = 0; i < NUM_OUTS; ++i) {
@@ -742,6 +816,26 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             float s1 = 2.0f * (1.0f - t);
             float3 acc = float3(0.0f, 0.0f, 0.0f);
             float  sumW = 0.0f;
+
+            // Asymmetric disocclusion guard for t != 0.50 (blocks Frame0/1 ghosting into characters on fast camera pans)
+            float k0 = 1.0f;
+            float k1 = 1.0f;
+            float2 uvG0 = clamp(uv - t * vWarpBase, generationRectMinUV, generationRectMaxUV);
+            float2 uvG1 = clamp(uv + (1.0f - t) * vWarpBase, generationRectMinUV, generationRectMaxUV);
+            [branch]
+            if (fastPanWave && abs(0.5f - t) > 0.02f) {
+                if (vRefLen > 6.0f) {
+                    float2 vf0 = fastVel(uvG0, flowScale, flowMinU, flowMaxU);
+                    float2 vf1 = fastVel(uvG1, flowScale, flowMinU, flowMaxU);
+                    float m0 = length((vf0 - vC) * imgDim);
+                    float m1 = length((vf1 - vC) * imgDim);
+                    float occ0 = smoothstep(thrLo, thrHi, m0) * (1.0f - smoothstep(thrLo, thrHi, m1));
+                    float occ1 = smoothstep(thrLo, thrHi, m1) * (1.0f - smoothstep(thrLo, thrHi, m0));
+                    k0 = 1.0f - occ0;
+                    k1 = 1.0f - occ1;
+                }
+            }
+
             [branch]
             if (needSplat) {
                 float2 uvS0 = bothSplat ? clamp(uv - t * vSplat, generationRectMinUV, generationRectMaxUV)
@@ -752,52 +846,79 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                 float b1 = lerp(s0, s1, v0Valid);
                 float mw0 = w03.x * b0;
                 float mw1 = w03.y * b1;
-                float ws0 = mw0 * (1.0f - v1Valid) + mw1 * v0Valid;
-                float ws1 = mw0 * v1Valid + mw1 * (1.0f - v0Valid);
+                float ws0 = (mw0 * (1.0f - v1Valid) + mw1 * v0Valid) * k0;
+                float ws1 = (mw0 * v1Valid + mw1 * (1.0f - v0Valid)) * k1;
                 if (ws0 > 1e-4f) acc += ws0 * r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb;
                 if (ws1 > 1e-4f) acc += ws1 * r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb;
-                sumW += mw0 + mw1;
+                sumW += ws0 + ws1;
             }
             [branch]
             if (needFlow) {
                 if (w03.z > 1e-4f) {
-                    float mw2 = w03.z * s1;
-                    acc += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                    sumW += mw2;
+                    float mw2 = w03.z * s1 * k0;
+                    if (mw2 > 1e-4f) {
+                        acc += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        sumW += mw2;
+                    }
                 }
                 if (w03.w > 1e-4f) {
-                    float mw3 = w03.w * s0;
-                    acc += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                    sumW += mw3;
+                    float mw3 = w03.w * s0 * k1;
+                    if (mw3 > 1e-4f) {
+                        acc += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        sumW += mw3;
+                    }
                 }
             }
             [branch]
             if (needRaw) {
-                acc += w4 * lerp(raw0, raw1, t);
-                sumW += w4;
+                float w4Eff = w4 * min(k0, k1);
+                if (w4Eff > 1e-4f) {
+                    acc += w4Eff * lerp(raw0, raw1, t);
+                    sumW += w4Eff;
+                }
             }
-            float3 outC = (sumW > 1e-5f) ? (acc * rcp(sumW)) : acc;
+            float3 outC = (sumW > 1e-3f)
+                ? (acc * rcp(sumW))
+                : ((k1 >= k0) ? r_input_rgb1.SampleLevel(g_sampler_linear, uvG1, 0.0f).rgb
+                              : r_input_rgb0.SampleLevel(g_sampler_linear, uvG0, 0.0f).rgb);
             storeMultiOut(i, tid.xy, outC, hudPack);
         }
         return;
     }
 
     // PATH B (~10-15% of screen: true silhouette / motion edges):
-    // 4-tap neighborhood ONCE + ultra-lean 1-tap foreground-first reprojection (ZERO alloca, 16x fewer fetches!)
-    float2 vR = fastVel(uv + float2( 14.0f,   0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
-    float2 vL = fastVel(uv + float2(-14.0f,   0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
-    float2 vD = fastVel(uv + float2(  0.0f,  14.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
-    float2 vU = fastVel(uv + float2(  0.0f, -14.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
+    // Motion-direction-agnostic neighbor arbitration + Endpoint Occlusion Guard (ZERO alloca!)
+    float2 vR = fastVel(uv + float2( probePx,     0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
+    float2 vL = fastVel(uv + float2(-probePx,     0.0f) * invImgDim, flowScale, flowMinU, flowMaxU);
+    float2 vD = fastVel(uv + float2(    0.0f,  probePx) * invImgDim, flowScale, flowMinU, flowMaxU);
+    float2 vU = fastVel(uv + float2(    0.0f, -probePx) * invImgDim, flowScale, flowMinU, flowMaxU);
 
-    float2 vMax = vC; float maxSq = dot(vC, vC);
-    float2 vMin = vC; float minSq = maxSq;
-    float sq;
-    sq = dot(vR, vR); if (sq > maxSq) { maxSq = sq; vMax = vR; } if (sq < minSq) { minSq = sq; vMin = vR; }
-    sq = dot(vL, vL); if (sq > maxSq) { maxSq = sq; vMax = vL; } if (sq < minSq) { minSq = sq; vMin = vL; }
-    sq = dot(vD, vD); if (sq > maxSq) { maxSq = sq; vMax = vD; } if (sq < minSq) { minSq = sq; vMin = vD; }
-    sq = dot(vU, vU); if (sq > maxSq) { maxSq = sq; vMax = vU; } if (sq < minSq) { minSq = sq; vMin = vU; }
-    float2 gradVec = (vMax - vMin) * imgDim;
-    bool hasMotionEdge = (dot(gradVec, gradVec) >= 4.0f);
+    float2 vOther = vC;
+    float  maxDiffSq = 0.0f;
+    float2 dVec; float dSq;
+    dVec = (vR - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vR; }
+    dVec = (vL - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vL; }
+    dVec = (vD - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vD; }
+    dVec = (vU - vC) * imgDim; dSq = dot(dVec, dVec); if (dSq > maxDiffSq) { maxDiffSq = dSq; vOther = vU; }
+    bool hasMotionEdge = (maxDiffSq >= 9.0f);
+
+    // Precompute true background velocity vBg ONCE for disocclusion fallbacks (vC is visible occluder iff bothSplat + luma matches!)
+    float2 vBg = vC;
+    if (hasMotionEdge) {
+        int2 sc0u = clamp(int2(uv * splat0Dim - 0.5f * (splat0Dim * invImgDim)), int2(0, 0), int2(splat0Dim) - 1);
+        int2 sc1u = clamp(int2(uv * splat1Dim - 0.5f * (splat1Dim * invImgDim)), int2(0, 0), int2(splat1Dim) - 1);
+        uint2 rs0u = r_input_packed_splatted0to05.Load(int3(sc0u, 0));
+        uint2 rs1u = r_input_packed_splatted1to05.Load(int3(sc1u, 0));
+        bool bothU = (rs0u.x != 2080340991u && rs0u.y >= 1u) && (rs1u.x != 2080340991u && rs1u.y >= 1u);
+        bool cIsOcc = bothU;
+        if (bothU) {
+            const float3 kLum = float3(0.299f, 0.587f, 0.114f);
+            float3 ca = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            float3 cb = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + 0.5f * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            cIsOcc = (abs(dot(kLum, ca - cb)) < 0.08f);
+        }
+        vBg = cIsOcc ? vOther : vC;
+    }
 
     [loop]
     for (int i = 0; i < NUM_OUTS; ++i) {
@@ -813,21 +934,58 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
             float2 bestUvM = clamp(uv + dT * vC, generationRectMinUV, generationRectMaxUV);
             bool useBg = false;
             if (hasMotionEdge && abs(dT) >= 1e-5f) {
-                float2 pFg = clamp(uv + dT * vMax, generationRectMinUV, generationRectMaxUV);
-                float2 vFg = fastVel(pFg, flowScale, flowMinU, flowMaxU);
-                if (length(((pFg - dT * vFg) - uv) * imgDim) < 2.0f) {
-                    bestUvM = pFg;
-                } else {
-                    float2 vBk = fastVel(bestUvM, flowScale, flowMinU, flowMaxU);
-                    useBg = (length(((bestUvM - dT * vBk) - uv) * imgDim) > 2.0f);
+                float2 vpC = fastVel(bestUvM, flowScale, flowMinU, flowMaxU);
+                bool hitC = (length(((bestUvM - dT * vpC) - uv) * imgDim) < 2.5f);
+                float2 pO = clamp(uv + dT * vOther, generationRectMinUV, generationRectMaxUV);
+                float2 vpO = fastVel(pO, flowScale, flowMinU, flowMaxU);
+                bool hitO = (length(((pO - dT * vpO) - uv) * imgDim) < 2.5f);
+                if (hitC && hitO) {
+                    const float3 kLum = float3(0.299f, 0.587f, 0.114f);
+                    float3 c0C = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 c1C = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vC, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 c0O = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vOther, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float3 c1O = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vOther, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                    float photoC = abs(dot(kLum, c0C - c1C));
+                    float photoO = abs(dot(kLum, c0O - c1O));
+                    if (photoO + 0.015f < photoC) bestUvM = pO;
+                } else if (hitO) {
+                    bestUvM = pO;
+                } else if (!hitC) {
+                    useBg = true;
                 }
             }
 
             if (useBg) {
-                synthRgb = (t < 0.5f)
-                    ? r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vMin, generationRectMinUV, generationRectMaxUV), 0.0f).rgb
-                    : r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vMin, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                float2 uB0 = clamp(uv - t * vBg, generationRectMinUV, generationRectMaxUV);
+                float2 uB1 = clamp(uv + (1.0f - t) * vBg, generationRectMinUV, generationRectMaxUV);
+                float eB0 = length((fastVel(uB0, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
+                float eB1 = length((fastVel(uB1, flowScale, flowMinU, flowMaxU) - vBg) * imgDim);
+                bool pickF1 = (t >= 0.5f);
+                if (eB0 > eB1 + 4.0f) pickF1 = true;
+                else if (eB1 > eB0 + 4.0f) pickF1 = false;
+                synthRgb = pickF1
+                    ? r_input_rgb1.SampleLevel(g_sampler_linear, uB1, 0.0f).rgb
+                    : r_input_rgb0.SampleLevel(g_sampler_linear, uB0, 0.0f).rgb;
             } else {
+                float k0 = 1.0f;
+                float k1 = 1.0f;
+                float2 vRefB = fastVel(bestUvM, flowScale, flowMinU, flowMaxU);
+                float2 uvG0 = clamp(uv - t * vRefB, generationRectMinUV, generationRectMaxUV);
+                float2 uvG1 = clamp(uv + (1.0f - t) * vRefB, generationRectMinUV, generationRectMaxUV);
+                float vRefLen = length(vRefB * imgDim);
+                if (abs(dT) > 0.02f && vRefLen > 6.0f) {
+                    float2 vf0 = fastVel(uvG0, flowScale, flowMinU, flowMaxU);
+                    float2 vf1 = fastVel(uvG1, flowScale, flowMinU, flowMaxU);
+                    float m0 = length((vf0 - vRefB) * imgDim);
+                    float m1 = length((vf1 - vRefB) * imgDim);
+                    float thrHi = max(6.0f, vRefLen * 0.45f);
+                    float thrLo = max(3.0f, vRefLen * 0.22f);
+                    float occ0 = smoothstep(thrLo, thrHi, m0) * (1.0f - smoothstep(thrLo, thrHi, m1));
+                    float occ1 = smoothstep(thrLo, thrHi, m1) * (1.0f - smoothstep(thrLo, thrHi, m0));
+                    k0 = 1.0f - occ0;
+                    k1 = 1.0f - occ1;
+                }
+
                 float4 w03; float w4;
                 sampleMaskWeightsPar(bestUvM, maskDim, w03, w4);
                 float3 acc = float3(0.0f, 0.0f, 0.0f);
@@ -851,34 +1009,44 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
                     float b1 = lerp(s0, s1, v0Valid);
                     float mw0 = w03.x * b0;
                     float mw1 = w03.y * b1;
-                    float ws0 = mw0 * (1.0f - v1Valid) + mw1 * v0Valid;
-                    float ws1 = mw0 * v1Valid + mw1 * (1.0f - v0Valid);
+                    float ws0 = (mw0 * (1.0f - v1Valid) + mw1 * v0Valid) * k0;
+                    float ws1 = (mw0 * v1Valid + mw1 * (1.0f - v0Valid)) * k1;
                     if (ws0 > 1e-4f) acc += ws0 * r_input_rgb0.SampleLevel(g_sampler_linear, uvS0, 0.0f).rgb;
                     if (ws1 > 1e-4f) acc += ws1 * r_input_rgb1.SampleLevel(g_sampler_linear, uvS1, 0.0f).rgb;
-                    sumW += mw0 + mw1;
+                    sumW += ws0 + ws1;
                 }
                 if (w03.z + w03.w > 1e-4f) {
                     float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, bestUvM, flowScale, flowMinU, flowMaxU);
                     float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM, flowScale, flowMinU, flowMaxU);
                     float2 vFl = flow1 - flow0;
                     if (w03.z > 1e-4f) {
-                        float mw2 = w03.z * s1;
-                        acc += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vFl, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                        sumW += mw2;
+                        float mw2 = w03.z * s1 * k0;
+                        if (mw2 > 1e-4f) {
+                            acc += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - t * vFl, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            sumW += mw2;
+                        }
                     }
                     if (w03.w > 1e-4f) {
-                        float mw3 = w03.w * s0;
-                        acc += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vFl, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                        sumW += mw3;
+                        float mw3 = w03.w * s0 * k1;
+                        if (mw3 > 1e-4f) {
+                            acc += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - t) * vFl, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                            sumW += mw3;
+                        }
                     }
                 }
                 if (w4 > 1e-4f) {
-                    float3 r0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
-                    float3 r1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
-                    acc += w4 * lerp(r0, r1, t);
-                    sumW += w4;
+                    float w4Eff = w4 * min(k0, k1);
+                    if (w4Eff > 1e-4f) {
+                        float3 r0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
+                        float3 r1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+                        acc += w4Eff * lerp(r0, r1, t);
+                        sumW += w4Eff;
+                    }
                 }
-                synthRgb = (sumW > 1e-5f) ? (acc * rcp(sumW)) : acc;
+                synthRgb = (sumW > 1e-3f)
+                    ? (acc * rcp(sumW))
+                    : ((k1 >= k0) ? r_input_rgb1.SampleLevel(g_sampler_linear, uvG1, 0.0f).rgb
+                                  : r_input_rgb0.SampleLevel(g_sampler_linear, uvG0, 0.0f).rgb);
             }
         }
         storeMultiOut(i, tid.xy, synthRgb, hudPack);
