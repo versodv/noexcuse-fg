@@ -123,7 +123,7 @@ jobs:
           gh release delete "$env:RELEASE_TAG" --yes 2>$null
           $ErrorActionPreference = "Stop"
           if ($env:IS_PRERELEASE -eq "true") {
-            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Active-FG VSync Bypass, UE5 FIFO 1:1 Sync & Base-Preserving DFG" --notes-file "dist\RELEASE_NOTES.md" --prerelease
+            gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — Cross-Engine Hardening (Readonly Config Fix, Pass190 NaN/scRGB/Alpha, 10-bit SDR Overlay & Auto-HUDLess Guard)" --notes-file "dist\RELEASE_NOTES.md" --prerelease
           } else {
             gh release create "$env:RELEASE_TAG" "$env:ZIP_PATH" "dist\SHA256SUMS.txt" --title "$env:RELEASE_TAG — RDNA 4 / RDNA 3 (3.5) / RDNA 2 FSR 4.0.2 MLFG + Multi-Frame Generation (DFG / 2x-6x)" --notes-file "dist\RELEASE_NOTES.md" --latest
           }

@@ -66,7 +66,11 @@ static std::string makePass190Hlsl(double targetT, bool is8k) {
 float2 unpackHalf2Safe(uint packed) {
     float x = f16tof32(packed & 0xFFFFu);
     float y = f16tof32(packed >> 16u);
-    return (x == 65504.0f) ? float2(0.0f, 0.0f) : float2(x, y);
+    return (x == 65504.0f || y == 65504.0f || !isfinite(x) || !isfinite(y)) ? float2(0.0f, 0.0f) : float2(x, y);
+}
+
+float3 sanitizeRgb3(float3 c) {
+    return float3(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f, isfinite(c.z) ? c.z : 0.0f);
 }
 
 // Scale-aware flow sampling using precomputed SGPR flow transform (zero per-sample GetDimensions/div!)
@@ -97,9 +101,10 @@ float2 exactVel(float2 uvM, float2 splat0Dim, float2 splat1Dim, float2 flowScale
 }
 
 void sampleMaskWeightsPar(float2 uvM, uint2 maskDim, out float4 w03, out float w4) {
-    float2 mCoord = max(uvM * float2(maskDim) - 0.5f, float2(0.0f, 0.0f));
-    uint2 p0 = min(uint2(floor(mCoord)), maskDim - 1u);
-    uint2 p1 = min(p0 + 1u, maskDim - 1u);
+    uint2 safeDim = max(maskDim, uint2(1u, 1u));
+    float2 mCoord = max(uvM * float2(safeDim) - 0.5f, float2(0.0f, 0.0f));
+    uint2 p0 = min(uint2(floor(mCoord)), safeDim - 1u);
+    uint2 p1 = min(p0 + 1u, safeDim - 1u);
     float2 f = saturate(mCoord - float2(p0));
     float2 omf = 1.0f - f;
     uint r0 = (p0.y + 1u) * MASK_ROW_STRIDE;
@@ -154,17 +159,18 @@ float3 pqToLinear(float3 c, float maxLum) {
     const float c1 = 0.8359375f;
     const float c2 = 18.8515625f;
     const float c3 = 18.6875f;
-    float3 p = pow(max(c, 0.0f), invM2);
+    float3 p = pow(max(c, 1e-7f), invM2);
     float3 num = max(p - c1, 0.0f);
     float3 den = max(c2 - c3 * p, 1e-6f);
-    return pow(num / den, invM1) * (10000.0f / max(maxLum, 1.0f));
+    return pow(max(num / den, 1e-7f), invM1) * (10000.0f / max(maxLum, 1.0f));
 }
 
 float computeHudAlpha(float3 curRgb, float3 hudUi) {
     float3 d = abs(curRgb - hudUi);
     float maxD = max(d.r, max(d.g, d.b));
-    if (WaveActiveAllTrue(maxD <= 0.002f)) return 0.0f;
-    if (maxD <= 0.002f) return 0.0f;
+    float thresh = (backBufferTransferFunction == 0u) ? 0.006f : 0.002f;
+    if (WaveActiveAllTrue(maxD <= thresh)) return 0.0f;
+    if (maxD <= thresh) return 0.0f;
     float3 linCur = curRgb;
     float3 linUi  = hudUi;
     if (backBufferTransferFunction == 0u) {
@@ -177,15 +183,15 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
         float scale = 0.0125f;
         float lo = minMaxLuminance.x * scale;
         float span = max((minMaxLuminance.y - minMaxLuminance.x) * scale, 1e-6f);
-        linCur = (curRgb - lo) / span;
-        linUi  = (hudUi  - lo) / span;
+        linCur = abs((curRgb - lo) / span);
+        linUi  = abs((hudUi  - lo) / span);
     }
     float3 mx = max(linCur, linUi);
     float3 mn = min(linCur, linUi);
     float3 ratio = float3(
-        (mx.r != 0.0f) ? (mn.r / mx.r) : 0.0f,
-        (mx.g != 0.0f) ? (mn.g / mx.g) : 0.0f,
-        (mx.b != 0.0f) ? (mn.b / mx.b) : 0.0f
+        (mx.r > 1e-6f) ? (mn.r / mx.r) : 0.0f,
+        (mx.g > 1e-6f) ? (mn.g / mx.g) : 0.0f,
+        (mx.b > 1e-6f) ? (mn.b / mx.b) : 0.0f
     );
     float3 rel = saturate((1.0f - ratio) * 10.0f);
     return max(rel.r, max(rel.g, rel.b));
@@ -219,11 +225,12 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
 
     float3 outRgb;
     bool earlyBypass = outsideRect || (reset != 0) || (hudPack.a >= 0.999h);
+    bool useHudUiOnBypass = (hudPack.a >= 0.999h) || (hudlessAttachedFactor != 0 && (reset != 0 || outsideRect));
     [branch]
     if (WaveActiveAllTrue(earlyBypass)) {
-        outRgb = (hudPack.a >= 0.999h) ? (float3)hudPack.rgb : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+        outRgb = useHudUiOnBypass ? (float3)hudPack.rgb : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
     } else if (earlyBypass) {
-        outRgb = (hudPack.a >= 0.999h) ? (float3)hudPack.rgb : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
+        outRgb = useHudUiOnBypass ? (float3)hudPack.rgb : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
     } else {
         uint2 maskDim = tensorSizes[90].xy;
         uint fTexW, fTexH;
@@ -483,7 +490,7 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
         }
     }
 
-    rw_prediction[tid.xy] = float4(outRgb, 0.0f);
+    rw_prediction[tid.xy] = float4(sanitizeRgb3(outRgb), 1.0f);
 }
 )HLSL";
     return s;
@@ -551,7 +558,11 @@ static std::string makePass190MultiHlsl(int mult, bool is8k) {
 float2 unpackHalf2Safe(uint packed) {
     float x = f16tof32(packed & 0xFFFFu);
     float y = f16tof32(packed >> 16u);
-    return (x == 65504.0f) ? float2(0.0f, 0.0f) : float2(x, y);
+    return (x == 65504.0f || y == 65504.0f || !isfinite(x) || !isfinite(y)) ? float2(0.0f, 0.0f) : float2(x, y);
+}
+
+float3 sanitizeRgb3(float3 c) {
+    return float3(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f, isfinite(c.z) ? c.z : 0.0f);
 }
 
 float2 sampleFlowScaled(Texture2D<half2> tex, float2 uvIn, float2 flowScale, float2 flowMinU, float2 flowMaxU) {
@@ -565,9 +576,10 @@ float2 fastVel(float2 uvM, float2 flowScale, float2 flowMinU, float2 flowMaxU) {
 }
 
 void sampleMaskWeightsPar(float2 uvM, uint2 maskDim, out float4 w03, out float w4) {
-    float2 mCoord = max(uvM * float2(maskDim) - 0.5f, float2(0.0f, 0.0f));
-    uint2 p0 = min(uint2(floor(mCoord)), maskDim - 1u);
-    uint2 p1 = min(p0 + 1u, maskDim - 1u);
+    uint2 safeDim = max(maskDim, uint2(1u, 1u));
+    float2 mCoord = max(uvM * float2(safeDim) - 0.5f, float2(0.0f, 0.0f));
+    uint2 p0 = min(uint2(floor(mCoord)), safeDim - 1u);
+    uint2 p1 = min(p0 + 1u, safeDim - 1u);
     float2 f = saturate(mCoord - float2(p0));
     float2 omf = 1.0f - f;
     uint r0 = (p0.y + 1u) * MASK_ROW_STRIDE;
@@ -621,17 +633,18 @@ float3 pqToLinear(float3 c, float maxLum) {
     const float c1 = 0.8359375f;
     const float c2 = 18.8515625f;
     const float c3 = 18.6875f;
-    float3 p = pow(max(c, 0.0f), invM2);
+    float3 p = pow(max(c, 1e-7f), invM2);
     float3 num = max(p - c1, 0.0f);
     float3 den = max(c2 - c3 * p, 1e-6f);
-    return pow(num / den, invM1) * (10000.0f / max(maxLum, 1.0f));
+    return pow(max(num / den, 1e-7f), invM1) * (10000.0f / max(maxLum, 1.0f));
 }
 
 float computeHudAlpha(float3 curRgb, float3 hudUi) {
     float3 d = abs(curRgb - hudUi);
     float maxD = max(d.r, max(d.g, d.b));
-    if (WaveActiveAllTrue(maxD <= 0.002f)) return 0.0f;
-    if (maxD <= 0.002f) return 0.0f;
+    float thresh = (backBufferTransferFunction == 0u) ? 0.006f : 0.002f;
+    if (WaveActiveAllTrue(maxD <= thresh)) return 0.0f;
+    if (maxD <= thresh) return 0.0f;
     float3 linCur = curRgb;
     float3 linUi  = hudUi;
     if (backBufferTransferFunction == 0u) {
@@ -644,22 +657,24 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
         float scale = 0.0125f;
         float lo = minMaxLuminance.x * scale;
         float span = max((minMaxLuminance.y - minMaxLuminance.x) * scale, 1e-6f);
-        linCur = (curRgb - lo) / span;
-        linUi  = (hudUi  - lo) / span;
+        linCur = abs((curRgb - lo) / span);
+        linUi  = abs((hudUi  - lo) / span);
     }
     float3 mx = max(linCur, linUi);
     float3 mn = min(linCur, linUi);
     float3 ratio = float3(
-        (mx.r != 0.0f) ? (mn.r / mx.r) : 0.0f,
-        (mx.g != 0.0f) ? (mn.g / mx.g) : 0.0f,
-        (mx.b != 0.0f) ? (mn.b / mx.b) : 0.0f
+        (mx.r > 1e-6f) ? (mn.r / mx.r) : 0.0f,
+        (mx.g > 1e-6f) ? (mn.g / mx.g) : 0.0f,
+        (mx.b > 1e-6f) ? (mn.b / mx.b) : 0.0f
     );
     float3 rel = saturate((1.0f - ratio) * 10.0f);
     return max(rel.r, max(rel.g, rel.b));
 }
 
 void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
-    if (hudPack.a > 0.001h) outRgb = lerp(outRgb, (float3)hudPack.rgb, (float)hudPack.a);
+    outRgb = sanitizeRgb3(outRgb);
+    if (hudPack.a >= 0.999h) outRgb = sanitizeRgb3((float3)hudPack.rgb);
+    else if (hudPack.a > 0.001h) outRgb = lerp(outRgb, sanitizeRgb3((float3)hudPack.rgb), (float)hudPack.a);
     if ((dispatchFlags & 1) != 0) {
         if (xy.x < 16u) outRgb.g = 1.0f;
         else if (xy.x > (displaySize.x - 16u)) outRgb += debugBarColor;
@@ -668,7 +683,7 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
         uint barH = (uint)max(32.0f, float(displaySize.x) * 0.015f);
         if (xy.y < barH && reset == 1) outRgb.r = 1.0f;
     }
-    float4 v = float4(outRgb, 0.0f);
+    float4 v = float4(outRgb, 1.0f);
     if (idx == 0) {
         rw_out0[xy] = v;
         if (writeHudRaw != 0u) rw_hudraw[xy] = v;
@@ -709,10 +724,11 @@ void storeMultiOut(int idx, uint2 xy, float3 outRgb, half4 hudPack) {
 
     // Opaque HUD / outside-rect / reset wave early-out (skips ALL flow/mask/splat/warp!)
     bool earlyBypass = outsideRect || (reset != 0) || (hudPack.a >= 0.999h);
+    bool useHudUiOnBypass = (hudPack.a >= 0.999h) || (hudlessAttachedFactor != 0 && (reset != 0 || outsideRect));
     [branch]
     if (WaveActiveAllTrue(earlyBypass)) {
-        float3 c = (hudPack.a >= 0.999h) ? (float3)hudPack.rgb : r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
-        float4 v = float4(c, 0.0f);
+        float3 c = sanitizeRgb3(useHudUiOnBypass ? (float3)hudPack.rgb : r_input_rgb1.Load(int3(tid.xy, 0)).rgb);
+        float4 v = float4(c, 1.0f);
         rw_out0[tid.xy] = v;
         if (writeHudRaw != 0u) rw_hudraw[tid.xy] = v;
         rw_out1[tid.xy] = v;
@@ -1109,14 +1125,15 @@ RWByteAddressBuffer ScratchBuffer  : register(u0);
 float3 linearToPq(float3 rgb, float2 minMaxLum) {
     float minL = minMaxLum.x * 0.0125f;
     float span = (minMaxLum.y - minMaxLum.x) * 0.0125f;
-    float3 x = max((rgb - minL) / max(span, 1e-6f), 0.0f);
+    float3 x = (rgb - minL) / max(span, 1e-6f);
+    // Exact ITU-R BT.709 -> BT.2020 matrix (rows sum to 1.0; clamp AFTER gamut transform to preserve wide-gamut scRGB!)
     float3 r2020;
-    r2020.r = x.r * 0.627404f + x.g * 0.069097f + x.b * 0.0163916f;
-    r2020.g = x.r * 0.329282f + x.g * 0.919541f + x.b * 0.0880132f;
-    r2020.b = x.r * 0.0433136f + x.g * 0.0113612f + x.b * 0.895595f;
-    float3 y = max(r2020 * 0.03f, 0.0f);
+    r2020.r = x.r * 0.627404f  + x.g * 0.329282f  + x.b * 0.0433136f;
+    r2020.g = x.r * 0.069097f  + x.g * 0.919541f  + x.b * 0.0113612f;
+    r2020.b = x.r * 0.0163916f + x.g * 0.0880132f + x.b * 0.895595f;
+    float3 y = max(r2020 * 0.03f, 1e-7f);
     float3 p = pow(y, 0.1593017578125f);
-    return pow((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+    return pow(max((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 1e-7f), 78.84375f);
 }
 
 [numthreads(8, 8, 1)]
@@ -1126,7 +1143,7 @@ void mlfi_4k_pass0(uint3 tid : SV_DispatchThreadID) {
     uint2 padDim  = tensorSizes[0].xy;
     uint2 flowDim = tensorSizes[70].xy;
 
-    float2 uv = (float2(tid.xy) + 0.5f) / float2(flowDim);
+    float2 uv = (float2(tid.xy) + 0.5f) / max(float2(flowDim), float2(1.0f, 1.0f));
     bool outsideRect = (uv.x > generationRectMaxUV.x || uv.y > generationRectMaxUV.y ||
                         uv.x < generationRectMinUV.x || uv.y < generationRectMinUV.y);
     bool oob = (tid.x >= padDim.x || tid.y >= padDim.y ||
@@ -1193,20 +1210,25 @@ RWByteAddressBuffer ScratchBuffer              : register(u0);
 float2 unpackHalf2Safe(uint packed) {
     float x = f16tof32(packed & 0xFFFFu);
     float y = f16tof32(packed >> 16u);
-    return (x == 65504.0f) ? float2(0.0f, 0.0f) : float2(x, y);
+    return (x == 65504.0f || y == 65504.0f || !isfinite(x) || !isfinite(y)) ? float2(0.0f, 0.0f) : float2(x, y);
+}
+
+float3 sanitizeRgb3(float3 c) {
+    return float3(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f, isfinite(c.z) ? c.z : 0.0f);
 }
 
 float3 linearToPq(float3 rgb, float2 minMaxLum) {
     float minL = minMaxLum.x * 0.0125f;
     float span = (minMaxLum.y - minMaxLum.x) * 0.0125f;
-    float3 x = max((rgb - minL) / max(span, 1e-6f), 0.0f);
+    float3 x = (rgb - minL) / max(span, 1e-6f);
+    // Exact ITU-R BT.709 -> BT.2020 matrix (rows sum to 1.0; clamp AFTER gamut transform!)
     float3 r2020;
-    r2020.r = x.r * 0.627404f + x.g * 0.069097f + x.b * 0.0163916f;
-    r2020.g = x.r * 0.329282f + x.g * 0.919541f + x.b * 0.0880132f;
-    r2020.b = x.r * 0.0433136f + x.g * 0.0113612f + x.b * 0.895595f;
-    float3 y = max(r2020 * 0.03f, 0.0f);
+    r2020.r = x.r * 0.627404f  + x.g * 0.329282f  + x.b * 0.0433136f;
+    r2020.g = x.r * 0.069097f  + x.g * 0.919541f  + x.b * 0.0113612f;
+    r2020.b = x.r * 0.0163916f + x.g * 0.0880132f + x.b * 0.895595f;
+    float3 y = max(r2020 * 0.03f, 1e-7f);
     float3 p = pow(y, 0.1593017578125f);
-    return pow((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+    return pow(max((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 1e-7f), 78.84375f);
 }
 
 float3 sampleRgb(Texture2D<float4> tex, float2 uv) {
@@ -1266,8 +1288,9 @@ void mlfi_4k_pass152(uint3 tid : SV_DispatchThreadID) {
         float2 splat0Dim = float2(s0W, s0H);
         float2 splat1Dim = float2(s1W, s1H);
 
-        int2 sc0 = clamp(int2(uv * splat0Dim - 0.5f * (splat0Dim.x / float(s2Dim.x))), int2(0, 0), int2(splat0Dim) - 1);
-        int2 sc1 = clamp(int2(uv * splat1Dim - 0.5f * (splat1Dim.x / float(s2Dim.x))), int2(0, 0), int2(splat1Dim) - 1);
+        float2 s2DimF = max(float2(s2Dim), float2(1.0f, 1.0f));
+        int2 sc0 = clamp(int2(uv * splat0Dim - 0.5f * (splat0Dim / s2DimF)), int2(0, 0), int2(splat0Dim) - 1);
+        int2 sc1 = clamp(int2(uv * splat1Dim - 0.5f * (splat1Dim / s2DimF)), int2(0, 0), int2(splat1Dim) - 1);
         float2 splat0 = unpackHalf2Safe(r_input_packed_splatted0to05.Load(int3(sc0, 0)).x);
         float2 splat1 = unpackHalf2Safe(r_input_packed_splatted1to05.Load(int3(sc1, 0)).x);
 

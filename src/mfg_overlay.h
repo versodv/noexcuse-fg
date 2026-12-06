@@ -260,7 +260,15 @@ private:
         // Fast pass-through path when menu is closed: only drain any orphan arrow key-ups.
         if (!blocking) {
             const bool hasPending = hasAnySwallowed();
-            const bool hasGrace   = (m_graceUntilTick.load(std::memory_order_relaxed) != 0);
+            uint64_t graceUntil = m_graceUntilTick.load(std::memory_order_relaxed);
+            bool hasGrace = false;
+            if (graceUntil != 0) {
+                if (GetTickCount64() >= graceUntil) {
+                    m_graceUntilTick.store(0, std::memory_order_relaxed);
+                } else {
+                    hasGrace = true;
+                }
+            }
             if (!hasPending && !hasGrace) {
                 return callOrig();
             }
@@ -572,6 +580,8 @@ public:
         }
     }
 
+    ~OverlayRenderer() { releaseGpu(); }
+
     void releaseGpu() {
         if (m_patchTex)  { m_patchTex->Release();  m_patchTex = nullptr; }
         if (m_cbUpload)  {
@@ -607,15 +617,16 @@ public:
         }
         m_lastPollTick = pollNow;
         HWND fg = GetForegroundWindow();
-        if (fg) {
+        if (!fg) return false;
+        {
             static const DWORD s_curPid = GetCurrentProcessId();
             DWORD fgPid = 0;
             GetWindowThreadProcessId(fg, &fgPid);
             if (fgPid != s_curPid) return false;
         }
-        if (gameHwnd) {
+        if (gameHwnd && IsWindow(gameHwnd)) {
             OverlayInputBlocker::instance().ensureAttached(gameHwnd);
-        } else if (fg) {
+        } else {
             OverlayInputBlocker::instance().ensureAttached(fg);
         }
         const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
@@ -944,7 +955,8 @@ public:
         bool telemetryEnabled = true,
         int collectLogState = 0,
         int activeRdna2Int8 = -1,
-        int activeNeuralScalePct = 0)
+        int activeNeuralScalePct = 0,
+        int knownTransferFunc = -1)
     {
         m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
@@ -995,7 +1007,7 @@ public:
         cb.panelH = ph;
         cb.selectedMode = (uint32_t)cfg.selectedMode;
         cb.compactMode = compact ? 1u : 0u;
-        cb.transferMode = detectTransferMode(bbDesc.Format);
+        cb.transferMode = detectTransferMode(bbDesc.Format, knownTransferFunc);
         cb.numRows = compact ? 1u : (isRdna2 ? 12u : 11u);
         cb.selectedRow = (uint32_t)m_selectedRow;
         cb.activeMult = (uint32_t)activeMult;
@@ -1233,19 +1245,25 @@ private:
     D3D12_GPU_VIRTUAL_ADDRESS m_cbGpuVa = 0;
     UINT            m_cbSlotIdx = 0;
     uint64_t        m_lastPollTick = 0;
+    uint64_t        m_initFailTick = 0;
 
     static DXGI_FORMAT stripSrgb(DXGI_FORMAT f) {
-        if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_R8G8B8A8_TYPELESS) return DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS) return DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (f == DXGI_FORMAT_R10G10B10A2_TYPELESS) return DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return DXGI_FORMAT_R16G16B16A16_FLOAT;
         return f;
     }
     static bool isSupportedUavFormat(DXGI_FORMAT f) {
         return f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
                f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R16G16B16A16_FLOAT;
     }
-    static uint32_t detectTransferMode(DXGI_FORMAT f) {
-        if (f == DXGI_FORMAT_R10G10B10A2_UNORM) return 1u;
-        if (f == DXGI_FORMAT_R16G16B16A16_FLOAT) return 2u;
+    static uint32_t detectTransferMode(DXGI_FORMAT f, int knownTransferFunc = -1) {
+        if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return 2u;
+        if (knownTransferFunc == 0) return 0u; // Explicit SDR (including 10-bit SDR R10G10B10A2_UNORM!)
+        if (knownTransferFunc == 1) return 1u; // Explicit HDR10 PQ
+        if (knownTransferFunc == 2) return 2u; // Explicit scRGB
+        if (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS) return 1u;
         return 0u;
     }
     static void writeRow(OverlayCB& cb, uint32_t row, const char* s) {
@@ -1261,6 +1279,8 @@ private:
 
     bool ensureResources(ID3D12Device* dev, DXGI_FORMAT uavFmt) {
         if (m_dev == dev && m_patchFmt == uavFmt && m_pso && m_patchTex && m_cbUpload && m_cbMapped) return true;
+        uint64_t now = GetTickCount64();
+        if (m_initFailTick != 0 && now >= m_initFailTick && (now - m_initFailTick) < 2000ULL) return false;
         releaseGpu();
         m_dev = dev;
 
@@ -1286,6 +1306,7 @@ private:
         ID3DBlob* errBlob = nullptr;
         if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) {
             if (errBlob) errBlob->Release();
+            m_initFailTick = GetTickCount64();
             releaseGpu(); return false;
         }
         if (errBlob) errBlob->Release();

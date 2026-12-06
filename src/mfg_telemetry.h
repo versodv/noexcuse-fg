@@ -91,7 +91,7 @@ struct ModeStats {
     }
 
     void addBase(float dtMs, float cpuMs, float gpuUtilPct, float mlfgGpuMs, float vrrWaitMs, uint32_t vramMB, uint32_t sharedMB) {
-        if (dtMs <= 0.25f || dtMs >= 500.0f) return;
+        if (!std::isfinite(dtMs) || dtMs <= 0.25f || dtMs >= 500.0f) return;
         if (baseDtMs.capacity() == 0) baseDtMs.reserve(4096);
         totalBaseFrames++;
         sumBaseDtMs += dtMs;
@@ -99,22 +99,22 @@ struct ModeStats {
             baseDtMs.push_back(dtMs);
         } else {
             // Deterministic stride replacement keeps representative distribution over long sessions
-            baseDtMs[(size_t)(totalBaseFrames % MAX_SAMPLES)] = dtMs;
+            baseDtMs[(size_t)((totalBaseFrames - 1u) % MAX_SAMPLES)] = dtMs;
         }
-        if (cpuMs > 0.05f && cpuMs < 200.0f) { sumCpuMs += cpuMs; cpuSamples++; }
-        if (gpuUtilPct > 0.5f && gpuUtilPct <= 100.5f) { sumGpuUtil += gpuUtilPct; gpuSamples++; }
-        if (mlfgGpuMs > 0.02f && mlfgGpuMs < 50.0f) {
+        if (std::isfinite(cpuMs) && cpuMs > 0.05f && cpuMs < 200.0f) { sumCpuMs += cpuMs; cpuSamples++; }
+        if (std::isfinite(gpuUtilPct) && gpuUtilPct > 0.5f && gpuUtilPct <= 100.5f) { sumGpuUtil += gpuUtilPct; gpuSamples++; }
+        if (std::isfinite(mlfgGpuMs) && mlfgGpuMs > 0.02f && mlfgGpuMs < 50.0f) {
             sumMlfgGpuMs += mlfgGpuMs;
             if (mlfgGpuMs > maxMlfgGpuMs) maxMlfgGpuMs = mlfgGpuMs;
             mlfgSamples++;
         }
-        if (vrrWaitMs >= 0.0f && vrrWaitMs < 100.0f) { sumVrrWaitMs += vrrWaitMs; vrrSamples++; }
+        if (std::isfinite(vrrWaitMs) && vrrWaitMs >= 0.0f && vrrWaitMs < 100.0f) { sumVrrWaitMs += vrrWaitMs; vrrSamples++; }
         if (vramMB > peakVramMB) peakVramMB = vramMB;
         if (sharedMB > peakSharedMB) peakSharedMB = sharedMB;
     }
 
     void addOut(float outMs) {
-        if (outMs <= 0.25f || outMs >= 250.0f) {
+        if (!std::isfinite(outMs) || outMs <= 0.25f || outMs >= 250.0f) {
             prevOutDtMs = 0.0f;
             return;
         }
@@ -129,7 +129,7 @@ struct ModeStats {
         if (outDtMs.size() < MAX_SAMPLES * 4) {
             outDtMs.push_back(outMs);
         } else {
-            outDtMs[(size_t)(totalOutFrames % (MAX_SAMPLES * 4))] = outMs;
+            outDtMs[(size_t)((totalOutFrames - 1u) % (MAX_SAMPLES * 4))] = outMs;
         }
     }
 };
@@ -171,7 +171,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.5.4";
+    std::string versionStr = "1.5.5.5-preview.1";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -227,6 +227,7 @@ struct GpuTimestampProfiler {
     uint64_t           gpuFreqHz = 0;
     uint64_t           seq = 0;
     uint32_t           lastSlot = 0;
+    uint32_t           heapGen = 0;
     bool               slotArmed[SLOTS] = {};
     double             emaMlfgGpuMs = 0.0;
     std::atomic<float> liveMlfgGpuMs{0.0f};
@@ -238,6 +239,7 @@ struct GpuTimestampProfiler {
     }
 
     void releaseLocked() {
+        heapGen++;
         if (readback && mapped) {
             D3D12_RANGE zero = {0, 0};
             readback->Unmap(0, &zero);
@@ -248,6 +250,8 @@ struct GpuTimestampProfiler {
         dev = nullptr;
         gpuFreqHz = 0;
         seq = 0;
+        emaMlfgGpuMs = 0.0;
+        liveMlfgGpuMs.store(0.0f, std::memory_order_relaxed);
         memset(slotArmed, 0, sizeof(slotArmed));
         initFailed = false;
     }
@@ -289,17 +293,17 @@ struct GpuTimestampProfiler {
             initFailed = true;
             return false;
         }
-        memset(mapped, 0, SLOTS * 2u * sizeof(uint64_t));
+        // Never CPU-write (memset) into D3D12_HEAP_TYPE_READBACK (D3D12 spec violation); slotArmed[] guards uninitialized slots
         dev = d;
         return (gpuFreqHz >= 1000000ULL);
     }
 
-    // Begin GPU timestamp on `cl` right before AMD MLFG dispatch; returns slot index or -1 if skipped
+    // Begin GPU timestamp on `cl` right before AMD MLFG dispatch; returns packed (heapGen<<8)|slot or -1 if skipped
     int beginMlfg(ID3D12Device* d, ID3D12CommandQueue* freqQueue, ID3D12GraphicsCommandList* cl) {
         if (!enabled.load(std::memory_order_relaxed)) return -1;
         if (!cl) return -1;
-        D3D12_COMMAND_LIST_TYPE clType = cl->GetType();
-        if (clType != D3D12_COMMAND_LIST_TYPE_DIRECT && clType != D3D12_COMMAND_LIST_TYPE_COMPUTE) return -1;
+        // Restrict to DIRECT CL matching freqQueue's clock domain & presentQueue drain lifetime (prevents Async Compute ResizeBuffers UAF!)
+        if (cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return -1;
         std::lock_guard<std::mutex> lk(tsMtx);
         if (!ensureInitLocked(d, freqQueue)) return -1;
 
@@ -325,14 +329,16 @@ struct GpuTimestampProfiler {
         seq++;
         cl->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u + 0u);
         lastSlot = slot;
-        return (int)slot;
+        return (int)(((heapGen & 0xFFFFu) << 8) | (slot & 0xFFu));
     }
 
-    void endMlfg(ID3D12GraphicsCommandList* cl, int slot) {
-        if (!enabled.load(std::memory_order_relaxed) || slot < 0 || !cl) return;
+    void endMlfg(ID3D12GraphicsCommandList* cl, int token) {
+        if (!enabled.load(std::memory_order_relaxed) || token < 0 || !cl) return;
         std::lock_guard<std::mutex> lk(tsMtx);
         if (!heap || !readback) return;
-        UINT s = (UINT)slot;
+        if (((uint32_t)token >> 8) != (heapGen & 0xFFFFu)) return; // heap was released/recreated between beginMlfg and endMlfg
+        UINT s = (UINT)(token & 0xFFu);
+        if (s >= SLOTS) return;
         cl->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, s * 2u + 1u);
         cl->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, s * 2u, 2u, readback, (UINT64)s * 2ULL * sizeof(uint64_t));
         slotArmed[s] = true;
@@ -361,6 +367,7 @@ public:
     bool      sessionReportFlushed = false;
     bool      sysProfileLogged = false;
     bool      gfxProfileLogged = false;
+    uint64_t  lastGfxLogTick = 0;
     bool      headerMetadataLogged = false;
 
     // Live [F7] Manual Benchmark Recorder
@@ -407,7 +414,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.5.4", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.5.5-preview.1", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -568,9 +575,14 @@ public:
                 lastPrepFovTenths.store(fovTenths, std::memory_order_relaxed);
             }
             if (telemetryEnabled.load(std::memory_order_relaxed) && (!gfxProfileLogged || (changed && prof.displayW > 0))) {
-                gfxProfileLogged = true;
-                gfxProfileLoggedAtomic.store(true, std::memory_order_release);
-                logNow = true;
+                const uint64_t nowTick = GetTickCount64();
+                // Rate-limit dynamic resolution scaling (DRS) [GFX-LIVE] logs to <= 1 per 5 seconds to prevent disk I/O stutter
+                if (!gfxProfileLogged || (nowTick >= lastGfxLogTick && (nowTick - lastGfxLogTick) >= 5000ULL)) {
+                    gfxProfileLogged = true;
+                    lastGfxLogTick = nowTick;
+                    gfxProfileLoggedAtomic.store(true, std::memory_order_release);
+                    logNow = true;
+                }
             }
         }
         if (logNow) logGraphicsProfile();
@@ -605,7 +617,7 @@ public:
     void pollVram(uint64_t nowTick, bool force = false) {
         if (!telemetryEnabled.load(std::memory_order_relaxed) && !force) return;
         uint64_t prev = lastVramPollTick.load(std::memory_order_relaxed);
-        if (!force && (nowTick - prev < 500ULL)) return;
+        if (!force && (nowTick >= prev && (nowTick - prev) < 500ULL)) return;
         if (!force && !lastVramPollTick.compare_exchange_strong(prev, nowTick, std::memory_order_acq_rel)) return;
         if (force) lastVramPollTick.store(nowTick, std::memory_order_release);
 
@@ -664,7 +676,7 @@ public:
                     float jit = (recentPrevOutDtMs > 0.25f) ? fabsf(e.outDtMs - recentPrevOutDtMs) : 0.0f;
                     recentPrevOutDtMs = e.outDtMs;
                     recentOut.push_back({ e.tickMs, e.outDtMs, jit });
-                    while (recentOut.size() > 12000 || (!recentOut.empty() && (e.tickMs - recentOut.front().tickMs) > 30000ULL)) {
+                    while (recentOut.size() > 12000 || (!recentOut.empty() && e.tickMs >= recentOut.front().tickMs && (e.tickMs - recentOut.front().tickMs) > 30000ULL)) {
                         recentOut.pop_front();
                     }
                 } else {
@@ -1563,7 +1575,9 @@ private:
             double b99Ms   = percentileSorted(bSorted, 0.99);
             double b1Low   = (b99Ms > 0.01) ? (1000.0 / b99Ms) : 0.0;
 
-            double avgOutMs = avgBaseMs, avgOutFps = avgBaseFps, out1Low = b1Low, out01Low = b1Low, outP99 = b99Ms, jitterMs = 0.0;
+            double b999Ms  = percentileSorted(bSorted, 0.999);
+            double b01Low  = (b999Ms > 0.01) ? (1000.0 / b999Ms) : 0.0;
+            double avgOutMs = avgBaseMs, avgOutFps = avgBaseFps, out1Low = b1Low, out01Low = b01Low, outP99 = b99Ms, jitterMs = 0.0;
             if (st.totalOutFrames >= 5 && !st.outDtMs.empty()) {
                 avgOutMs  = st.sumOutDtMs / (double)st.totalOutFrames;
                 avgOutFps = (avgOutMs > 0.01) ? (1000.0 / avgOutMs) : 0.0;
@@ -1582,7 +1596,7 @@ private:
             double avgMlfgMs = (st.mlfgSamples > 0) ? (st.sumMlfgGpuMs / (double)st.mlfgSamples) : 0.0;
             double avgVrrMs  = (st.vrrSamples > 0)  ? (st.sumVrrWaitMs / (double)st.vrrSamples) : 0.0;
 
-            const char* limitStr = "GPU";
+            const char* limitStr = (st.gpuSamples > 0) ? "GPU" : "N/A";
             if (avgVrrMs >= 1.5)                         limitStr = "VRR";
             else if (avgGpuPct > 1.0 && avgGpuPct < 88.0) limitStr = "CPU";
 

@@ -1,20 +1,19 @@
-# NoExcuse __TAG__ (`noexcuse-fg`) — Fused 1-Dispatch MFG, 10% Base-Preserving DFG, Auto-HUDLess Guard & Overlay Overhaul
+# NoExcuse __TAG__ (`noexcuse-fg`) — Cross-Engine Hardening Preview
 
 > [!NOTE]
-> **Stable Release (`__TAG__`):** Consolidates and hardens all `preview.1`–`preview.5` upgrades into a verified stable release for RDNA 4, RDNA 3/3.5, and RDNA 2:
-> - **Fused 1-Dispatch `pass190_multi` & Fused `HUD-FIX`:** Generates all `3×`–`6×` extra sub-frames in a single compute dispatch (`ZERO CopyResource`, `alloca=0`) with `_SRGB` view stripping and GPU-drained descriptor updates on live multiplier switches.
-> - **Improved `3×–6×` Camera-Pan Disocclusion Guard:** Motion-direction-agnostic `(vC, vOther)` arbitration, photometric overlap checks, resolution-proportional probing, Endpoint Occlusion Guard, and scRGB FP16 highlight protection reduce character-around ghosting and smearing during fast pans.
-> - **Automatic Broken/All-Black `HUDLess` Guard (`DisableHudless=0/auto`):** Automatically detects games delivering an all-black `HUDLessColor` texture (e.g. *Cyberpunk 2077* FSR 4 FG where stock `2×` and `3×–6×` were forced to copy static frames) and switches seamlessly to `presentColor` for true MLFG interpolation — zero overhead on healthy `HUDLess` games after the first check.
-> - **10% Base-Preserving DFG + Async/RT Anti-Ping-Pong:** Protects real Base FPS within `10%` (`0.90` Step-UP / `0.83` Step-DOWN, `7%` hysteresis) and calibrates peak GPU utilization under VRR cap (`dfgPeakBusyGpuUtil`), preventing unnecessary Base FPS drops and `3× ↔ 4×` oscillation in Async Compute / RT titles.
-> - **4K `FAST` Flicker Fix & Live Hot-Swap Hardening:** Fixes 4K `FAST 50%/75%` bottom-of-screen flicker across all 88 1D border-zeroer passes (`kDispRules`), fixes live hot-swap PSO priority order, and eliminates false `ratchetUnwind` pacing sawtooths.
-> - **Active-FG `VSync=1` Bypass & UE5 1:1 Lock-Step FIFO Sync:** Automatically bypasses forced `SyncInterval=1` while FG is active (e.g. *Mafia: The Old Country*) and trims stale `FG=OFF`/warmup FIFO entries in whole `{G, R}` pairs.
-> - **Overlay & Hotkey Upgrades:**
->   - **Framed `MODE` Pills & Dedicated RDNA 2 Live `RES` Row (`[100%] [75%] [50%]`)** with direct mouse & keyboard control.
->   - **`Enter`-Only Selection:** `Space` no longer triggers menu selections/toggles (stays free for in-game jump/actions).
->   - **Configurable Menu Hotkey (`MenuKey` in `rdna3_mlfg.ini`):** Change `Home` to `Insert`, `End`, `F1`–`F12`, `Numpad0`–`9`, `Tilde`, or any VK code.
->   - **Persistent 1-Line FPS + `MLFG MS` Counter (`PageUp` / `F8`):** Compact always-on bar showing `Multiplier | Base->Out FPS | MLFG ms` (configurable via `FpsCounterKey` & `FpsCounter=1`).
->   - **Arrow-Key-Only Input Lock (`BlockInputInMenu=1`)** and 1-click English `install_game.bat` + `uninstall_game.bat`.
-> - **Upgrading from `v1.5.5.2` / `v1.5.5.3` / `v1.5.5.4-preview.*`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
+> **Preview Release (`__TAG__`):** Full line-by-line cross-engine audit & hardening pass verified with a new 11-scenario isolated DX12 stress suite (`11/11 PASS`) + live `2×–6×` SwapChain suite on **AMD Radeon RX 7800 XT**:
+> - **Zero-Crash `ffxConfigure` on Read-Only Descriptors & Chained `pNext`:** Eliminates `const_cast` mutation on game-owned `ffxConfigureDescFrameGeneration` structs (which crashed `0xC0000005` on `PAGE_READONLY` / `.rdata` / Rust / UE5 immutable structs) via a 144-byte stack copy, walks `pNext` chains properly, and guards `HUDLess` queries cleanly.
+> - **Multi-Context & Menu-Only `ffxDispatch` Hardening:** Routes slow-path `0x00020003` dispatches through full MFG + pacing (preventing silent `2×` fallback in multi-context engines), stops menu-only `PREPARE_V2` calls from exhausting the 16-try tail-upload window, adds bounds/mutex protection to external shader pack loading, checks `VirtualProtect` return values, and skips loader-lock unsafe teardown on process exit (`DLL_PROCESS_DETACH`).
+> - **`pass190` / Scaled I/O Shader Fixes (scRGB, `NaN`, Alpha & Camera-Cut HUD):**
+>   - Fixes **transposed Rec.709 → Rec.2020 matrix** in `pass0_scaled` & `pass152_scaled` and preserves wide-gamut negative scRGB channels before clamping.
+>   - Adds `isfinite()` / `sanitizeRgb3()` guards in `unpackHalf2Safe` and outputs so FP16 `NaN/Inf` inputs never poison generated frames (`G0 nan=0`).
+>   - Sets `output.a = 1.0f` across all `pass190` / `pass190_multi` shaders (preventing transparent/broken capture or alpha-composited swapchains).
+>   - Preserves translucent HUD (`r_hudless_ui`) on `reset=true` camera cuts, fixes `pass152_scaled` Y-axis splat scaling, guards `pow()` against fast-math NaN, and raises SDR `computeHudAlpha` deadband (`0.002 → 0.006`) to kill 1-LSB dark-grain false-opaque HUD.
+> - **Auto-HUDLess Guard Loading-Screen Protection:** Filters out static black loading screens & bright logos (requiring active motion above the neural zero-input flow floor `maxFlow > 0.008f` across 3 checks, non-reset) so healthy `HUDLess` games are never falsely latched to `HUDLess=NO`; also cleans up `diagInsp` COM resources on device change and resets guard state on context destroy.
+> - **10-Bit SDR Overlay & Input Guards:** Passes the explicit FFX transfer function (`0=SDR / 1=PQ / 2=scRGB`) to the overlay so `R10G10B10A2_UNORM` SDR swapchains render true SDR instead of washed-out PQ (`8-bit max=0.961` vs `10-bit max=0.960`); adds `_TYPELESS` view stripping, `~OverlayRenderer()` GPU cleanup, 2 s init-failure backoff, expired grace-period reset, and null/stale `HWND` input guards.
+> - **SwapChain & Pacer Engine Compatibility:** Handles `ResizeBuffers1(0, ...)` array broadcast safely, adds `12 → 8 → orig` buffer-count fallback on `ResizeBuffers` / `ResizeBuffers1`, caps `SetMaximumFrameLatency` to the actual `BufferCount`, drains the present queue before reallocating `extraRing`, snapshots `pacerRingCount` to prevent a divide-by-zero race, re-baselines D3DKMT GPU counters after Alt-Tab (`>5 s`), and guards RDNA 2 INT8 live hot-swap against failed weight staging.
+> - **Telemetry & GPU Timestamp Safety:** Rejects `NaN/Inf` in `ModeStats` (preventing poisoned averages and `std::sort` UB), rate-limits dynamic-resolution (DRS) `[GFX-LIVE]` disk logs to ≤1 per 5 s (60 DRS frames → 1 line), removes illegal CPU `memset` on `READBACK` heaps, adds `heapGen` tokens, and restricts timestamps to `DIRECT` command lists (preventing Async Compute clock-domain mismatches).
+> - **Upgrading from `v1.5.5.2` / `v1.5.5.3` / `v1.5.5.4`:** **Zero shader rebuild required** — just replace the DLL (or run `install_game.bat`).
 > - **Upgrading from `v1.5.5.1` or earlier:** Running **`install_game.bat`** (or `setup_shaders.bat`) automatically refreshes local shader packs (~20 s) on RDNA 2/3/3.5; RDNA 4 continues with zero shader packs.
 
 > [!CAUTION]

@@ -499,6 +499,11 @@ struct EngineState {
     std::atomic<bool>    autoDisableHudless{false};
     bool                 hudlessGuardChecked = false;
     int                  hudlessGuardBlackStreak = 0;
+
+    // Cross-engine state tracking: explicit FFX transfer function (0=SDR, 1=PQ, 2=scRGB, -1=unknown)
+    // and actual DXGI SwapChain buffer count after fallback-aware creation/resize.
+    std::atomic<int>     lastKnownTransferFunc{-1};
+    std::atomic<UINT>    actualRealBufCount{MIN_REAL_SWAPCHAIN_BUFFERS};
 };
 
 static EngineState g_mfg;
@@ -640,7 +645,29 @@ static void pollGpuUtil(int64_t nowQpc) {
     const double dtSec = double(nowQpc - g_mfg.gpuPrevPollQpc) / double(g_mfg.qpcFreq.QuadPart);
     if (dtSec < 0.20) return; // Sample every 200 ms (~5 Hz, negligible overhead)
     g_mfg.gpuPrevPollQpc = nowQpc;
-    if (dtSec > 5.0) return; // Ignore stale delta after long pause/alt-tab
+    if (dtSec > 5.0) {
+        // Re-baseline running-time counters after long pause / Alt-Tab so the next poll
+        // does not compute a multi-second delta over 200 ms and falsely spike GPU util to 100%.
+        alignas(16) uint8_t reBuf[2048] = {};
+        *(uint32_t*)(reBuf + 0x00) = 5u;
+        memcpy(reBuf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+        *(uint32_t*)(reBuf + g_mfg.gpuNodeIdOffset) = 0u;
+        if (sQueryStats(reBuf) == 0) {
+            g_mfg.gpuPrevNode0Rt = *(int64_t*)(reBuf + 0x18);
+        }
+        HANDLE hCurProcRe = GetCurrentProcess();
+        for (uint32_t n = 0; n < g_mfg.gpuNodeCount; ++n) {
+            memset(reBuf, 0, sizeof(reBuf));
+            *(uint32_t*)(reBuf + 0x00) = 6u;
+            memcpy(reBuf + 0x04, &g_mfg.gpuAdapterLuid, sizeof(LUID));
+            memcpy(reBuf + 0x10, &hCurProcRe, sizeof(HANDLE));
+            *(uint32_t*)(reBuf + g_mfg.gpuNodeIdOffset) = n;
+            if (sQueryStats(reBuf) == 0) {
+                g_mfg.gpuPrevProcNodeRt[n] = *(int64_t*)(reBuf + 0x18);
+            }
+        }
+        return;
+    }
 
     const double dt100ns = dtSec * 1e7; // RunningTime is in 100-ns units
     alignas(16) uint8_t buf[2048] = {};
@@ -833,23 +860,24 @@ static uint32_t handleAmdPacerHookImpl(
             g_mfg.pacerLastBaseT = 0;
             g_mfg.pacerDecayStreak = 0;
         }
-        if (g_mfg.pacerRingCount >= 2) {
+        const int rCnt = std::clamp(g_mfg.pacerRingCount, 0, 10);
+        if (rCnt >= 2) {
             int64_t sum = 0, mn = g_mfg.pacerRing[0], mx = g_mfg.pacerRing[0];
-            for (int i = 0; i < g_mfg.pacerRingCount; ++i) {
+            for (int i = 0; i < rCnt; ++i) {
                 int64_t v = g_mfg.pacerRing[i];
                 sum += v;
                 if (v < mn) mn = v;
                 if (v > mx) mx = v;
             }
-            if (g_mfg.pacerRingCount >= 6) {
-                trueBaseT = (sum - mn - mx) / (int64_t)(g_mfg.pacerRingCount - 2); // outlier-immune trimmed mean
+            if (rCnt >= 6) {
+                trueBaseT = (sum - mn - mx) / (int64_t)(rCnt - 2); // outlier-immune trimmed mean
             } else {
                 // Blend early post-switch samples with game EMA so a single short frame after mode switch
                 // can never collapse baseT (e.g. 22.8ms -> 16.9ms -> 9.5ms dtR2G0 spike).
                 const double earlySeedMs = std::clamp(g_mfg.emaGameBaseDtMs.load(std::memory_order_relaxed), 3.0, 120.0);
                 const int64_t earlySeedT = std::max(vrrFloorTicks, (int64_t)(earlySeedMs * qpcMs));
-                const int64_t ringMeanT  = sum / (int64_t)g_mfg.pacerRingCount;
-                trueBaseT = (ringMeanT * (int64_t)g_mfg.pacerRingCount + earlySeedT * 2LL) / (int64_t)(g_mfg.pacerRingCount + 2);
+                const int64_t ringMeanT  = sum / (int64_t)rCnt;
+                trueBaseT = (ringMeanT * (int64_t)rCnt + earlySeedT * 2LL) / (int64_t)(rCnt + 2);
             }
         }
     }
@@ -1053,7 +1081,7 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.5-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1861,6 +1889,13 @@ static void finishDestroyContext(void* ctx) {
         }
         g_mfg.hasAnyNeuralScaleCtx.store(anySc, std::memory_order_release);
         g_mfg.hotSwapPsoOverrideActive.store(anyOv, std::memory_order_release);
+        if (g_mfg.ctxPsos.empty()) {
+            g_mfg.lastFgDevice.store(nullptr, std::memory_order_release);
+            g_mfg.lastKnownTransferFunc.store(-1, std::memory_order_release);
+            g_mfg.hudlessGuardChecked = false;
+            g_mfg.hudlessGuardBlackStreak = 0;
+            g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+        }
     }
     if (toRelease) {
         waitForActiveDispatchesZero(500);
@@ -2045,6 +2080,7 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     if (g_mfg.extraW != (UINT)rd.Width || g_mfg.extraH != rd.Height ||
         (g_mfg.extraFmt != wantFmt && g_mfg.extraFmt != rd.Format) ||
         (needUav && g_mfg.extraLayersAlloc > 0 && !g_mfg.extraUavCapable)) {
+        drainPresentQueueGpu();
         releaseExtraTextures();
     }
     if (g_mfg.extraLayersAlloc >= neededLayers && g_mfg.extraRing[0][neededLayers - 1]) {
@@ -2574,7 +2610,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.tele.telemetryEnabled.load(std::memory_order_relaxed),
             g_mfg.tele.collectLogState.load(std::memory_order_relaxed),
             g_mfg.activeRdna2Int8.load(std::memory_order_relaxed),
-            g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed));
+            g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed),
+            g_mfg.lastKnownTransferFunc.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -2884,7 +2921,7 @@ static void runDiagPass190Inspector(
     if ((!g_mfg.pacingDiagEnabled && !wantGuard) || g_mfg.diagInspFailed || !dev || !cl) return;
     const uint64_t seq = ++g_mfg.diagInspSeq;
     const bool hitDiag  = g_mfg.pacingDiagEnabled && (seq == 15ULL || (seq % 120ULL) == 0ULL);
-    const bool hitGuard = wantGuard && (seq == 30ULL || (seq > 30ULL && (seq % 60ULL) == 0ULL && seq <= 1800ULL));
+    const bool hitGuard = wantGuard && (seq == 30ULL || (seq > 30ULL && (seq % 60ULL) == 0ULL && seq <= 3600ULL));
     if (!hitDiag && !hitGuard) return;
 
     if (g_mfg.diagInspPending && g_mfg.diagInspRb) {
@@ -2897,21 +2934,27 @@ static void runDiagPass190Inspector(
             const uint32_t rgb1Lit = ((u[14] >> 16u) & 0xFFu);
             const int hudAtt = (int)u[6];
             if (wantGuard && hudAtt != 0) {
+                const bool isReset = ((int)u[4] != 0);
+                const float maxFlow = f[19];
                 if (rgb1Lit >= 1u) {
                     // HUDLess has valid non-black scene pixels -> healthy! Stop checking permanently.
                     g_mfg.hudlessGuardChecked = true;
                     g_mfg.hudlessGuardBlackStreak = 0;
-                } else if (uiLit >= 10u) {
-                    // presentColor (hudUi) is brightly lit on >=10/25 grid points while HUDLess (rgb1) is 0/25 pure black!
+                } else if (uiLit >= 10u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.008f) {
+                    // Active non-reset moving scene (above MLFG ~0.002 zero-input flow noise floor,
+                    // skipping static black loading screens/logos): presentColor (hudUi) is brightly lit
+                    // on >=10/25 grid points while HUDLess (rgb1) is 0/25 pure black!
                     g_mfg.hudlessGuardBlackStreak++;
-                    if (g_mfg.hudlessGuardBlackStreak >= 2) {
+                    if (g_mfg.hudlessGuardBlackStreak >= 3) {
                         g_mfg.autoDisableHudless.store(true, std::memory_order_release);
                         g_mfg.hudlessGuardChecked = true;
                         if (g_mfg.log) {
-                            g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detected broken all-black HUDLess texture (rgb1=0/25 lit vs presentColor=%u/25 lit, hudAlpha>=0.99=%u/25) -> automatically switching to presentColor for true MLFG interpolation!\n",
-                                uiLit, hiCnt);
+                            g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detected broken all-black HUDLess texture (rgb1=0/25 lit vs presentColor=%u/25 lit, maxFlow=%.4f, hudAlpha>=0.99=%u/25) -> automatically switching to presentColor for true MLFG interpolation!\n",
+                                uiLit, maxFlow, hiCnt);
                         }
                     }
+                } else if (uiLit < 10u || isReset || !(std::isfinite(maxFlow) && maxFlow > 0.008f)) {
+                    g_mfg.hudlessGuardBlackStreak = 0;
                 }
             }
             if (g_mfg.pacingDiagEnabled && g_mfg.log) {
@@ -2928,12 +2971,18 @@ static void runDiagPass190Inspector(
         g_mfg.diagInspPending = false;
         if (!g_mfg.pacingDiagEnabled && g_mfg.hudlessGuardChecked) return;
     }
-    if (!g_mfg.pacingDiagEnabled && seq >= 1800ULL) {
+    if (!g_mfg.pacingDiagEnabled && seq >= 3600ULL) {
         g_mfg.hudlessGuardChecked = true;
         return;
     }
 
     if (!g_mfg.diagInspPso || g_mfg.diagInspDev != dev) {
+        if (g_mfg.diagInspPso) { g_mfg.diagInspPso->Release(); g_mfg.diagInspPso = nullptr; }
+        if (g_mfg.diagInspRs)  { g_mfg.diagInspRs->Release();  g_mfg.diagInspRs = nullptr; }
+        if (g_mfg.diagInspGpu) { g_mfg.diagInspGpu->Release(); g_mfg.diagInspGpu = nullptr; }
+        if (g_mfg.diagInspRb)  { g_mfg.diagInspRb->Release();  g_mfg.diagInspRb = nullptr; }
+        g_mfg.diagInspDev = nullptr;
+        g_mfg.diagInspPending = false;
         using PfnD3DCompile = HRESULT (WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
                                                 LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
         HMODULE hc = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -4389,14 +4438,25 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers(
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers(sc, adjBufCount, w, h, fmt, flags);
+        if (FAILED(hr) && adjBufCount > 8u && bufCount < 8u) {
+            if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers(%u) failed hr=0x%08lX -> retrying with 8 buffers\n", adjBufCount, hr);
+            hr = g_mfg.origResizeBuffers(sc, 8u, w, h, fmt, flags);
+        }
+        if (FAILED(hr) && adjBufCount != bufCount) {
+            if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers fallback -> retrying original bufCount=%u\n", bufCount);
+            hr = g_mfg.origResizeBuffers(sc, bufCount, w, h, fmt, flags);
+        }
         if (SUCCEEDED(hr) && g_mfg.realSC) {
             DXGI_SWAP_CHAIN_DESC1 sd1{};
-            if (SUCCEEDED(g_mfg.realSC->GetDesc1(&sd1))) {
-                g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
-            }
             BOOL isFs = FALSE;
             g_mfg.realSC->GetFullscreenState(&isFs, nullptr);
             g_mfg.realScIsFullscreen.store(isFs != FALSE, std::memory_order_release);
+            if (SUCCEEDED(g_mfg.realSC->GetDesc1(&sd1))) {
+                g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
+                g_mfg.actualRealBufCount.store(sd1.BufferCount > 0 ? sd1.BufferCount : MIN_REAL_SWAPCHAIN_BUFFERS, std::memory_order_release);
+                g_mfg.tele.onSwapChainInfo(sd1.Width, sd1.Height, sd1.Format, sd1.BufferCount, sd1.Flags,
+                    g_mfg.cachedMonitorHz.load(std::memory_order_relaxed), isFs != FALSE);
+            }
             g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
         }
     }
@@ -4412,11 +4472,25 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         return g_mfg.origResizeBuffers1(sc, bufCount, w, h, fmt, flags, nodeMask, presentQueues);
     }
     UINT adjBufCount = bufCount;
-    UINT extMasks[MIN_REAL_SWAPCHAIN_BUFFERS] = {};
-    IUnknown* extQueues[MIN_REAL_SWAPCHAIN_BUFFERS] = {};
+    UINT extMasks[16] = {};
+    IUnknown* extQueues[16] = {};
     const UINT* passMasks = nodeMask;
     IUnknown* const* passQueues = presentQueues;
-    if (bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) {
+    if (bufCount == 0 && nodeMask && presentQueues) {
+        // DXGI preserves existing BufferCount when bufCount == 0 and reads that many entries from
+        // nodeMask/presentQueues. Because we inflated the real SwapChain to MIN_REAL_SWAPCHAIN_BUFFERS,
+        // callers expecting 2-3 buffers may pass a smaller array -> safely broadcast entry [0] to actual count!
+        DXGI_SWAP_CHAIN_DESC1 curSd{};
+        UINT curCnt = g_mfg.actualRealBufCount.load(std::memory_order_acquire);
+        if (SUCCEEDED(sc->GetDesc1(&curSd)) && curSd.BufferCount > 0) curCnt = curSd.BufferCount;
+        if (curCnt > 16u) curCnt = 16u;
+        for (UINT i = 0; i < curCnt; i++) {
+            extMasks[i]  = nodeMask[0];
+            extQueues[i] = presentQueues[0];
+        }
+        passMasks  = extMasks;
+        passQueues = extQueues;
+    } else if (bufCount > 0 && bufCount < MIN_REAL_SWAPCHAIN_BUFFERS) {
         adjBufCount = MIN_REAL_SWAPCHAIN_BUFFERS;
         if (nodeMask && presentQueues) {
             for (UINT i = 0; i < MIN_REAL_SWAPCHAIN_BUFFERS; i++) {
@@ -4435,14 +4509,25 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
         releasePresentGpuResources();
         if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u->%u, %ux%u, fmt=%d)\n", bufCount, adjBufCount, w, h, (int)fmt);
         hr = g_mfg.origResizeBuffers1(sc, adjBufCount, w, h, fmt, flags, passMasks, passQueues);
+        if (FAILED(hr) && adjBufCount > 8u && bufCount > 0 && bufCount < 8u) {
+            if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1(%u) failed hr=0x%08lX -> retrying with 8 buffers\n", adjBufCount, hr);
+            hr = g_mfg.origResizeBuffers1(sc, 8u, w, h, fmt, flags, passMasks, passQueues);
+        }
+        if (FAILED(hr) && adjBufCount != bufCount) {
+            if (g_mfg.log) g_mfg.log("[RDNA-MLFG] MFG: ResizeBuffers1 fallback -> retrying original bufCount=%u\n", bufCount);
+            hr = g_mfg.origResizeBuffers1(sc, bufCount, w, h, fmt, flags, nodeMask, presentQueues);
+        }
         if (SUCCEEDED(hr) && g_mfg.realSC) {
             DXGI_SWAP_CHAIN_DESC1 sd1{};
-            if (SUCCEEDED(g_mfg.realSC->GetDesc1(&sd1))) {
-                g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
-            }
             BOOL isFs = FALSE;
             g_mfg.realSC->GetFullscreenState(&isFs, nullptr);
             g_mfg.realScIsFullscreen.store(isFs != FALSE, std::memory_order_release);
+            if (SUCCEEDED(g_mfg.realSC->GetDesc1(&sd1))) {
+                g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
+                g_mfg.actualRealBufCount.store(sd1.BufferCount > 0 ? sd1.BufferCount : MIN_REAL_SWAPCHAIN_BUFFERS, std::memory_order_release);
+                g_mfg.tele.onSwapChainInfo(sd1.Width, sd1.Height, sd1.Format, sd1.BufferCount, sd1.Flags,
+                    g_mfg.cachedMonitorHz.load(std::memory_order_relaxed), isFs != FALSE);
+            }
             g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
         }
     }
@@ -4451,8 +4536,10 @@ static HRESULT STDMETHODCALLTYPE hook_RealResizeBuffers1(
 }
 
 static HRESULT STDMETHODCALLTYPE hook_RealSetMaxLatency(IDXGISwapChain2* sc, UINT maxLatency) {
-    if ((IDXGISwapChain*)sc == (IDXGISwapChain*)g_mfg.realSC && maxLatency < MIN_REAL_SWAPCHAIN_BUFFERS) {
-        maxLatency = MIN_REAL_SWAPCHAIN_BUFFERS;
+    if ((IDXGISwapChain*)sc == (IDXGISwapChain*)g_mfg.realSC) {
+        UINT actualCnt = g_mfg.actualRealBufCount.load(std::memory_order_acquire);
+        UINT targetLat = (actualCnt > 0 && actualCnt < MIN_REAL_SWAPCHAIN_BUFFERS) ? actualCnt : MIN_REAL_SWAPCHAIN_BUFFERS;
+        if (maxLatency < targetLat) maxLatency = targetLat;
     }
     return g_mfg.origSetMaxLatency(sc, maxLatency);
 }
@@ -4465,15 +4552,18 @@ static void hookProxySwapChain(IDXGISwapChain4* proxySC) {
     void** vt = *(void***)proxySC;
     if (vt && vt != g_mfg.hookedProxyVt && vt != g_mfg.hookedRealVt) {
         DWORD oldP = 0;
-        VirtualProtect(vt, 24 * sizeof(void*), PAGE_READWRITE, &oldP);
-        g_mfg.origProxyPresent  = (decltype(g_mfg.origProxyPresent))vt[8];
-        g_mfg.origProxyPresent1 = (decltype(g_mfg.origProxyPresent1))vt[22];
-        InterlockedExchangePointer(&vt[8],  (void*)hook_ProxyPresent);
-        InterlockedExchangePointer(&vt[22], (void*)hook_ProxyPresent1);
-        VirtualProtect(vt, 24 * sizeof(void*), oldP, &oldP);
-        g_mfg.hookedProxyVt = vt;
-        if (g_mfg.log) {
-            g_mfg.log("[RDNA-MLFG] MFG: Hooked FFX proxy SwapChain=%p (lock-step FIFO phase active!)\n", proxySC);
+        if (VirtualProtect(vt, 24 * sizeof(void*), PAGE_READWRITE, &oldP)) {
+            g_mfg.origProxyPresent  = (decltype(g_mfg.origProxyPresent))vt[8];
+            g_mfg.origProxyPresent1 = (decltype(g_mfg.origProxyPresent1))vt[22];
+            InterlockedExchangePointer(&vt[8],  (void*)hook_ProxyPresent);
+            InterlockedExchangePointer(&vt[22], (void*)hook_ProxyPresent1);
+            VirtualProtect(vt, 24 * sizeof(void*), oldP, &oldP);
+            g_mfg.hookedProxyVt = vt;
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Hooked FFX proxy SwapChain=%p (lock-step FIFO phase active!)\n", proxySC);
+            }
+        } else if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG WARN: VirtualProtect failed on proxy SwapChain vtable=%p (err=%lu)\n", vt, GetLastError());
         }
     }
 }
@@ -4512,12 +4602,15 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
         realSC->GetFullscreenState(&isFs, nullptr);
         g_mfg.realScCanTear.store((sd1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0, std::memory_order_release);
         g_mfg.realScIsFullscreen.store(isFs != FALSE, std::memory_order_release);
+        g_mfg.actualRealBufCount.store(sd1.BufferCount > 0 ? sd1.BufferCount : MIN_REAL_SWAPCHAIN_BUFFERS, std::memory_order_release);
         g_mfg.tearingOverrideBlocked.store(false, std::memory_order_release);
         g_mfg.tele.onSwapChainInfo(sd1.Width, sd1.Height, sd1.Format, sd1.BufferCount, sd1.Flags,
             g_mfg.cachedMonitorHz.load(std::memory_order_relaxed), isFs != FALSE);
         if (sd1.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+            UINT targetLat = (sd1.BufferCount > 0 && sd1.BufferCount < MIN_REAL_SWAPCHAIN_BUFFERS)
+                ? sd1.BufferCount : MIN_REAL_SWAPCHAIN_BUFFERS;
             realSC->GetMaximumFrameLatency(&prevLat);
-            hrLat = realSC->SetMaximumFrameLatency(MIN_REAL_SWAPCHAIN_BUFFERS);
+            hrLat = realSC->SetMaximumFrameLatency(targetLat);
             realSC->GetMaximumFrameLatency(&newLat);
         }
     }
@@ -4532,22 +4625,25 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
     void** vt = *(void***)realSC;
     if (vt && vt != g_mfg.hookedRealVt) {
         DWORD oldP = 0;
-        VirtualProtect(vt, 42 * sizeof(void*), PAGE_READWRITE, &oldP);
-        g_mfg.origPresent        = (decltype(g_mfg.origPresent))vt[8];
-        g_mfg.origResizeBuffers  = (decltype(g_mfg.origResizeBuffers))vt[13];
-        g_mfg.origPresent1       = (decltype(g_mfg.origPresent1))vt[22];
-        g_mfg.origSetMaxLatency  = (decltype(g_mfg.origSetMaxLatency))vt[31];
-        g_mfg.origResizeBuffers1 = (decltype(g_mfg.origResizeBuffers1))vt[39];
-        InterlockedExchangePointer(&vt[8],  (void*)hook_RealPresent);
-        InterlockedExchangePointer(&vt[13], (void*)hook_RealResizeBuffers);
-        InterlockedExchangePointer(&vt[22], (void*)hook_RealPresent1);
-        InterlockedExchangePointer(&vt[31], (void*)hook_RealSetMaxLatency);
-        InterlockedExchangePointer(&vt[39], (void*)hook_RealResizeBuffers1);
-        VirtualProtect(vt, 42 * sizeof(void*), oldP, &oldP);
-        g_mfg.hookedRealVt = vt;
-        if (g_mfg.log) {
-            g_mfg.log("[RDNA-MLFG] MFG: Hooked real DXGI SwapChain=%p queue=%p hwnd=%p realBufs=%u maxLat=%u->%u (hr=0x%08lX)\n",
-                realSC, presentQueue, hwnd, sd1.BufferCount, prevLat, newLat, hrLat);
+        if (VirtualProtect(vt, 42 * sizeof(void*), PAGE_READWRITE, &oldP)) {
+            g_mfg.origPresent        = (decltype(g_mfg.origPresent))vt[8];
+            g_mfg.origResizeBuffers  = (decltype(g_mfg.origResizeBuffers))vt[13];
+            g_mfg.origPresent1       = (decltype(g_mfg.origPresent1))vt[22];
+            g_mfg.origSetMaxLatency  = (decltype(g_mfg.origSetMaxLatency))vt[31];
+            g_mfg.origResizeBuffers1 = (decltype(g_mfg.origResizeBuffers1))vt[39];
+            InterlockedExchangePointer(&vt[8],  (void*)hook_RealPresent);
+            InterlockedExchangePointer(&vt[13], (void*)hook_RealResizeBuffers);
+            InterlockedExchangePointer(&vt[22], (void*)hook_RealPresent1);
+            InterlockedExchangePointer(&vt[31], (void*)hook_RealSetMaxLatency);
+            InterlockedExchangePointer(&vt[39], (void*)hook_RealResizeBuffers1);
+            VirtualProtect(vt, 42 * sizeof(void*), oldP, &oldP);
+            g_mfg.hookedRealVt = vt;
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Hooked real DXGI SwapChain=%p queue=%p hwnd=%p realBufs=%u maxLat=%u->%u (hr=0x%08lX)\n",
+                    realSC, presentQueue, hwnd, sd1.BufferCount, prevLat, newLat, hrLat);
+            }
+        } else if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG WARN: VirtualProtect failed on real SwapChain vtable=%p (err=%lu)\n", vt, GetLastError());
         }
     }
 }
@@ -4806,7 +4902,12 @@ static void applyPendingHotSwapLocked(EngineState::ContextPsos& cp, ID3D12Graphi
                 didWeightCopy = true;
             }
         }
-        hs.activeShaderSet = wantSet;
+        if (wantSet == 0 || didWeightCopy || hs.uploadedInt8Set == wantSet) {
+            hs.activeShaderSet = wantSet;
+        } else if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] LIVE HOT-SWAP WARN: INT8 weight staging failed for set=%d -> keeping psoSet=%d to avoid weight mismatch!\n",
+                wantSet, prevSet);
+        }
     }
 
     cp.scale.scalePct = wantScalePct;
@@ -4879,6 +4980,7 @@ static uint32_t dispatchFrameGenMfg(
         uint32_t tf = *(const uint32_t*)(raw + 272);
         float minL  = *(const float*)(raw + 276);
         float maxL  = *(const float*)(raw + 280);
+        g_mfg.lastKnownTransferFunc.store((int)tf, std::memory_order_relaxed);
         if (tf != sLastTf || fabsf(maxL - sLastMaxL) > 1.0f) {
             sLastTf = tf; sLastMaxL = maxL;
             g_mfg.tele.onFgDispatchMeta(tf, minL, maxL);
