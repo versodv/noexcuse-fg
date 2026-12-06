@@ -147,6 +147,7 @@ struct EngineState {
         ID3D12PipelineState* psoMulti4 = nullptr;   // 4X: u1=t25, u2=t50, u3=t75
         ID3D12PipelineState* psoMulti5 = nullptr;   // 5X: u1=t20, u2=t40, u3=t60, u4=t80
         ID3D12PipelineState* psoMulti6 = nullptr;   // 6X: u1=t17, u2=t33, u3=t50, u4=t67, u5=t83
+        ID3D12PipelineState* psoNoHudPost = nullptr; // Dedicated No-HUDLess UI/Ghost/Dialogue/Wipe post-pass (3X..6X)
     };
     struct NeuralScaleState {
         struct ScaledDisp { UINT gx, gy; uint8_t kind; }; // 0=keep, 1=2D override, 4=1D border (+4 safe)
@@ -203,6 +204,7 @@ struct EngineState {
         ID3D12Device*    fgDevice = nullptr;
         ID3D12RootSignature*  multiRootSig = nullptr;
         ID3D12DescriptorHeap* multiHeap    = nullptr;
+        ID3D12Resource*       ghostMaskBuf = nullptr; // Per-8x4-wave ghost-candidate bitmask (u7) for pass190_nohud_post fast-skip
         UINT                  multiDescInc = 0;
         uint32_t              multiSliceSeq = 0;
         NeuralScaleState scale{};
@@ -1090,7 +1092,7 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.5", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.6", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1569,6 +1571,7 @@ static void releasePass190Set(EngineState::Pass190Set& s) {
     if (s.psoMulti4) { s.psoMulti4->Release(); s.psoMulti4 = nullptr; }
     if (s.psoMulti5) { s.psoMulti5->Release(); s.psoMulti5 = nullptr; }
     if (s.psoMulti6) { s.psoMulti6->Release(); s.psoMulti6 = nullptr; }
+    if (s.psoNoHudPost) { s.psoNoHudPost->Release(); s.psoNoHudPost = nullptr; }
     s.psoStock190 = nullptr;
 }
 
@@ -1577,6 +1580,7 @@ static void releaseContextPsos(EngineState::ContextPsos& cp) {
     releasePass190Set(cp.set8k);
     if (cp.multiRootSig) { cp.multiRootSig->Release(); cp.multiRootSig = nullptr; }
     if (cp.multiHeap)    { cp.multiHeap->Release();    cp.multiHeap = nullptr; }
+    if (cp.ghostMaskBuf) { cp.ghostMaskBuf->Release(); cp.ghostMaskBuf = nullptr; }
     cp.multiDescInc = 0;
     cp.multiSliceSeq = 0;
     if (cp.scale.cbBuf) { cp.scale.cbBuf->Release(); cp.scale.cbBuf = nullptr; }
@@ -2058,7 +2062,7 @@ static void onPass190Created(
     if (!pending.multiRootSig) {
         D3D12_DESCRIPTOR_RANGE uavRange = {};
         uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        uavRange.NumDescriptors = 7; // u0..u6
+        uavRange.NumDescriptors = 8; // u0..u7 (u7 = per-wave ghost-candidate bitmask for nohud_post)
         uavRange.BaseShaderRegister = 0;
         uavRange.OffsetInDescriptorsFromTableStart = 0;
 
@@ -2112,11 +2116,25 @@ static void onPass190Created(
     if (pending.multiRootSig && !pending.multiHeap) {
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 16 * 16; // 16 rotating slices x 16 descriptors (u0..u6 + t1..t7)
+        hd.NumDescriptors = 16 * 16; // 16 rotating slices x 16 descriptors (u0..u7 + t1..t7)
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&pending.multiHeap)))) {
             pending.multiDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
+    }
+    if (pending.multiRootSig && pending.multiHeap && !pending.ghostMaskBuf) {
+        D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 1024ULL * 544ULL * 8ULL; // Up to 8K (960x540 8x8 groups x 2 uints = 4.45 MB)
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.Format = DXGI_FORMAT_UNKNOWN;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&pending.ghostMaskBuf));
     }
     if (pending.multiRootSig && pending.multiHeap) {
         auto cloneMulti = [&](const uint8_t* bc, size_t len, const char* tag) -> ID3D12PipelineState* {
@@ -2142,6 +2160,7 @@ static void onPass190Created(
             dst.psoMulti5 = cloneMulti(k_mfg_pass190_m5, sizeof(k_mfg_pass190_m5), "m5");
             dst.psoMulti6 = cloneMulti(k_mfg_pass190_m6, sizeof(k_mfg_pass190_m6), "m6");
         }
+        dst.psoNoHudPost = cloneMulti(k_mfg_pass190_nohud_post, sizeof(k_mfg_pass190_nohud_post), "nohud_post");
     }
     if (g_mfg.log) {
         g_mfg.log("[RDNA-MLFG] MFG: Cloned 10+4 %s pass190 PSOs (stock=%p fused m3=%p m4=%p m5=%p m6=%p)\n",
@@ -3263,10 +3282,10 @@ static bool tryFusedMultiDispatch(
     // 1. Copy u0 (ScratchBuffer) & t1..t7 directly from AMD's non-shader-visible CPU heap into our shader-visible slice!
     copyFn(cp->fgDevice, 1, {sliceCpu + 0u * inc}, {capU0}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     for (int k = 0; k < 7; ++k) {
-        copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(7 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        copyFn(cp->fgDevice, 1, {sliceCpu + (SIZE_T)(8 + k) * inc}, {capT[k]}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
 
-    // 2. Create UAVs u1 (out0), u2..u5 (extraRing[s][0..3]), u6 (curHudRaw or dummy out0)
+    // 2. Create UAVs u1 (out0), u2..u5 (extraRing[s][0..3]), u6 (curHudRaw or dummy out0), u7 (ghostMaskBuf)
     D3D12_UNORDERED_ACCESS_VIEW_DESC uavOut = {};
     uavOut.Format = hudFixStripSrgb(g_mfg.curDispatchOut->GetDesc().Format);
     uavOut.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -3284,6 +3303,17 @@ static bool tryFusedMultiDispatch(
     cp->fgDevice->CreateUnorderedAccessView(
         fuseHudRaw ? g_mfg.curHudRaw : g_mfg.curDispatchOut,
         nullptr, fuseHudRaw ? &uavEx : &uavOut, {sliceCpu + 6u * inc});
+    if (cp->ghostMaskBuf) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavGm = {};
+        uavGm.Format = DXGI_FORMAT_R32_TYPELESS;
+        uavGm.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uavGm.Buffer.FirstElement = 0;
+        uavGm.Buffer.NumElements = 1024u * 544u * 2u;
+        uavGm.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        cp->fgDevice->CreateUnorderedAccessView(cp->ghostMaskBuf, nullptr, &uavGm, {sliceCpu + 7u * inc});
+    } else {
+        copyFn(cp->fgDevice, 1, {sliceCpu + 7u * inc}, {capU0}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
 
     auto setHeapsFn   = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetHeaps.load(std::memory_order_acquire)   : g_mfg.origSetHeaps.load(std::memory_order_relaxed);
     auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
@@ -3311,14 +3341,27 @@ static bool tryFusedMultiDispatch(
     setRootSigFn(cl, cp->multiRootSig);
     psoFn(cl, multiPso);
     setRootTblFn(cl, 0, {sliceGpu});
-    setRootTblFn(cl, 1, {sliceGpu + 7ULL * inc});
+    setRootTblFn(cl, 1, {sliceGpu + 8ULL * inc});
     cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
     cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
     cl->SetComputeRoot32BitConstant(4, fuseHudRaw ? 1u : 0u, 0);
     dispFn(cl, gx, gy, gz);
 
+    // 4b. Dedicated No-HUDLess UI/Ghost/Dialogue/Wipe post-pass: runs ONLY when HUDLess=NO (0.000 ms on HUDLess=YES!)
+    const bool noHudlessNow = !hasT7 || !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
+                              g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+    if (noHudlessNow && ps->psoNoHudPost && cp->ghostMaskBuf) {
+        D3D12_RESOURCE_BARRIER uavBar = {};
+        uavBar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavBar.UAV.pResource = nullptr;
+        cl->ResourceBarrier(1, &uavBar);
+        psoFn(cl, ps->psoNoHudPost);
+        cl->SetComputeRoot32BitConstant(4, (fuseHudRaw ? 1u : 0u) | (uint32_t(mult) << 8u), 0);
+        dispFn(cl, gx, gy, gz);
+    }
+
     if (g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && hasT7 && !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) {
-        runDiagPass190Inspector(cp->fgDevice, cl, {sliceGpu + 7ULL * inc}, g_mfg.curAmdCbv[2],
+        runDiagPass190Inspector(cp->fgDevice, cl, {sliceGpu + 8ULL * inc}, g_mfg.curAmdCbv[2],
             setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn);
     }
 
