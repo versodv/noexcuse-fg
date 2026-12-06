@@ -146,6 +146,7 @@ struct ModernRenderParams {
     float jitterMs = 0.0f;
     float mlfgGpuMs = 0.0f;
     float gpuUtilPct = 0.0f;
+    int   hudStatus = 0;        // 0=OFF, 1=OK, 2=FALLBACK, 3=CHECK, 4=FIX (HUD-Fix)
     int   collectLogState = 0;
     bool  showLogToast = false;
     int   logFeedResult = 0; // 1=saving, 2=saved, 3=failed
@@ -337,6 +338,26 @@ public:
             case 4:  return {0.78f, 0.44f, 0.08f};
             case 5:  return {0.78f, 0.21f, 0.14f};
             default: return {0.76f, 0.14f, 0.44f};
+        }
+    }
+
+    static const char* hudStatusShort(int st) {
+        switch (st) {
+            case 1:  return "HUD OK";
+            case 2:  return "HUD FBCK";
+            case 3:  return "HUD CHK";
+            case 4:  return "HUD FIX";
+            default: return "HUD OFF";
+        }
+    }
+
+    static UiColor hudStatusColor(int st, UiColor txtDim) {
+        switch (st) {
+            case 1:  return UiColor::rgb(72, 232, 152);  // Mint green: verified healthy HUDLess
+            case 2:  return UiColor::rgb(250, 180, 52);  // Amber: Guard fell back to presentColor
+            case 4:  return UiColor::rgb(96, 206, 255);  // Sky: presentCallback GPU HUD-Fix
+            case 3:  return UiColor::rgb(176, 192, 214); // Neutral: actively checking
+            default: return txtDim;
         }
     }
 
@@ -807,6 +828,12 @@ public:
         }
 
         // Dynamic live telemetry overlay (drawn cleanly on top of the static telemetry containers!)
+        const float realMult = (p.fgActive && p.baseFps > 1.0f && p.outFps > 1.0f) ? (p.outFps / p.baseFps) : 0.0f;
+        const bool multDegraded = (p.fgActive && p.activeMult >= 2 && p.baseFps > 5.0f && realMult < ((float)p.activeMult * 0.80f));
+        const UiColor multCol = multDegraded ? UiColor::rgb(252, 108, 92) : acc;
+        const char* hudTxt = hudStatusShort(p.hudStatus);
+        const UiColor hudCol = hudStatusColor(p.hudStatus, txtDim);
+
         if (isCmp) {
             const int hx0 = (int)x0 + 12, hx1 = (int)x1 - 12, hy0 = m_teleY0;
             char heroStr[64];
@@ -815,43 +842,46 @@ public:
             drawText(m_segoeHero, hx0 + 14, hy0 + 5, heroStr, txtMain, 1.0f);
 
             if (p.fgActive) {
-                char multBadge[16];
-                snprintf(multBadge, sizeof(multBadge), "%d\x02", p.activeMult);
+                char multBadge[24];
+                if (realMult > 0.05f) snprintf(multBadge, sizeof(multBadge), "%.2f\x02 / %d\x02", realMult, p.activeMult);
+                else                  snprintf(multBadge, sizeof(multBadge), "%d\x02", p.activeMult);
                 int mw = fBold.measureWidth(multBadge) + 18;
-                fillRoundedRect((float)(hx1 - 12 - mw), (float)(hy0 + 9), (float)(hx1 - 12), (float)(hy0 + 31), 6.0f, accF.mul(1.15f), accF.mul(0.85f), 0.98f);
+                UiColor bFill = multDegraded ? UiColor::rgb(196, 48, 48) : accF;
+                fillRoundedRect((float)(hx1 - 12 - mw), (float)(hy0 + 9), (float)(hx1 - 12), (float)(hy0 + 31), 6.0f, bFill.mul(1.15f), bFill.mul(0.85f), 0.98f);
                 drawText(fBold, hx1 - 12 - mw + 9, hy0 + 11, multBadge, UiColor::rgb(255, 255, 255), 1.0f);
             }
 
-            char subStats[96];
+            char subStats[112];
             if (p.fgActive) {
                 if (p.mlfgGpuMs > 0.05f)
-                    snprintf(subStats, sizeof(subStats), "MLFG %.2f ms  \x03  Jitter %.2f ms  \x03  GPU %.0f%%  \x03  %d Hz", p.mlfgGpuMs, p.jitterMs, p.gpuUtilPct, p.dispMonHz);
+                    snprintf(subStats, sizeof(subStats), "MLFG %.2f ms  \x03  Jit %.2f ms  \x03  GPU %.0f%%  \x03  %s", p.mlfgGpuMs, p.jitterMs, p.gpuUtilPct, hudTxt);
                 else
-                    snprintf(subStats, sizeof(subStats), "MLFG -- ms  \x03  Jitter %.2f ms  \x03  GPU %.0f%%  \x03  %d Hz", p.jitterMs, p.gpuUtilPct, p.dispMonHz);
+                    snprintf(subStats, sizeof(subStats), "MLFG -- ms  \x03  Jit %.2f ms  \x03  GPU %.0f%%  \x03  %s", p.jitterMs, p.gpuUtilPct, hudTxt);
             } else {
-                snprintf(subStats, sizeof(subStats), "GPU %.0f%%  \x03  Monitor %d Hz  \x03  %s", p.gpuUtilPct, p.dispMonHz, p.benchRec ? "REC LIVE" : "F7 Bench");
+                snprintf(subStats, sizeof(subStats), "GPU %.0f%%  \x03  %d Hz  \x03  %s  \x03  %s", p.gpuUtilPct, p.dispMonHz, hudTxt, p.benchRec ? "REC LIVE" : "F7 Bench");
             }
-            drawText(fMicro, hx0 + 14, hy0 + 33, subStats, txtMuted, 0.96f);
+            drawText(fMicro, hx0 + 14, hy0 + 33, subStats, (p.fgActive && p.hudStatus == 2) ? hudCol : txtMuted, 0.96f);
         } else if (isMin) {
             const int bx0 = (int)x0 + 14, bx1 = (int)x1 - 14;
             const int colW = (bx1 - bx0) / 4;
-            auto drawCol = [&](int ci, const char* k, const char* v, const char* sub, UiColor valCol) {
+            auto drawCol = [&](int ci, const char* k, const char* v, const char* sub, UiColor valCol, UiColor subCol) {
                 int cx = bx0 + ci * colW;
                 drawText(fMicro, cx + 4, m_teleY0 + 2, k, txtDim, 1.0f);
                 drawText(fNum,   cx + 4, m_teleY0 + 17, v, valCol, 1.0f);
-                drawText(fMicro, cx + 4, m_teleY0 + 37, sub, txtMuted, 0.95f);
+                drawText(fMicro, cx + 4, m_teleY0 + 37, sub, subCol, 0.95f);
             };
             char v0[24], s0[24], v1[24], s1[24], v2[24], s2[24], v3[24], s3[24];
             if (p.fgActive) {
                 snprintf(v0, sizeof(v0), "%.1f", p.baseFps);
                 snprintf(s0, sizeof(s0), "%.1f ms", p.baseMs);
                 snprintf(v1, sizeof(v1), "%.1f", p.outFps);
-                snprintf(s1, sizeof(s1), "%d\x02  %.1f ms", p.activeMult, p.outMs);
+                if (realMult > 0.05f) snprintf(s1, sizeof(s1), "%.2f\x02/%d\x02  %.1fms", realMult, p.activeMult, p.outMs);
+                else                  snprintf(s1, sizeof(s1), "%d\x02  %.1f ms", p.activeMult, p.outMs);
                 snprintf(v2, sizeof(v2), "%.2f", p.jitterMs);
                 snprintf(s2, sizeof(s2), "GPU %.0f%%", p.gpuUtilPct);
                 if (p.mlfgGpuMs > 0.05f) snprintf(v3, sizeof(v3), "%.2f ms", p.mlfgGpuMs);
                 else snprintf(v3, sizeof(v3), "-- ms");
-                snprintf(s3, sizeof(s3), "%d Hz", p.dispMonHz);
+                snprintf(s3, sizeof(s3), "%s", hudTxt);
             } else {
                 snprintf(v0, sizeof(v0), "%.1f", p.baseFps);
                 snprintf(s0, sizeof(s0), "FG OFF");
@@ -860,12 +890,12 @@ public:
                 snprintf(v2, sizeof(v2), "%.0f%%", p.gpuUtilPct);
                 snprintf(s2, sizeof(s2), "GPU Load");
                 snprintf(v3, sizeof(v3), "%d Hz", p.dispMonHz);
-                snprintf(s3, sizeof(s3), p.benchRec ? "REC LIVE" : "F7 Bench");
+                snprintf(s3, sizeof(s3), "%s", p.benchRec ? "REC LIVE" : hudTxt);
             }
-            drawCol(0, "BASE FPS", v0, s0, txtMain);
-            drawCol(1, "OUTPUT",   v1, s1, acc);
-            drawCol(2, "JITTER",   v2, s2, txtMain);
-            drawCol(3, "MLFG GPU", v3, s3, txtMain);
+            drawCol(0, "BASE FPS", v0, s0, txtMain, txtMuted);
+            drawCol(1, "OUTPUT",   v1, s1, multCol, multDegraded ? multCol : txtMuted);
+            drawCol(2, "JITTER",   v2, s2, txtMain, txtMuted);
+            drawCol(3, "MLFG GPU", v3, s3, txtMain, p.fgActive ? hudCol : txtMuted);
         } else {
             const int gx0 = (int)x0 + 12, gx1 = (int)x1 - 12;
             const int gap = 8;
@@ -887,10 +917,12 @@ public:
 
                 drawText(fMicro, c10.x0 + 10, c10.y0 + 4, "OUTPUT", txtDim, 1.0f);
                 snprintf(b1, sizeof(b1), "%.1f FPS", p.outFps);
-                drawText(fNum,   c10.x0 + 10, c10.y0 + 16, b1, acc, 1.0f);
-                snprintf(b2, sizeof(b2), "%d\x02", p.activeMult);
+                drawText(fNum,   c10.x0 + 10, c10.y0 + 16, b1, multCol, 1.0f);
+                if (realMult > 0.05f) snprintf(b2, sizeof(b2), "%.2f\x02/%d\x02", realMult, p.activeMult);
+                else                  snprintf(b2, sizeof(b2), "%d\x02", p.activeMult);
                 int mw = fMicro.measureWidth(b2) + 12;
-                fillRoundedRect((float)(c10.x1 - 8 - mw), (float)(c10.y0 + 4), (float)(c10.x1 - 8), (float)(c10.y0 + 18), 4.0f, accF.mul(1.1f), accF.mul(0.85f), 0.96f);
+                UiColor bFill = multDegraded ? UiColor::rgb(196, 48, 48) : accF;
+                fillRoundedRect((float)(c10.x1 - 8 - mw), (float)(c10.y0 + 4), (float)(c10.x1 - 8), (float)(c10.y0 + 18), 4.0f, bFill.mul(1.1f), bFill.mul(0.85f), 0.96f);
                 drawText(fMicro, c10.x1 - 8 - mw + 6, c10.y0 + 5, b2, UiColor::rgb(255,255,255), 1.0f);
                 snprintf(b2, sizeof(b2), "%.1f ms", p.outMs);
                 w2 = fMicro.measureWidth(b2);
@@ -911,8 +943,10 @@ public:
                 else                     snprintf(b1, sizeof(b1), "-- ms");
                 drawText(fNum,   c11.x0 + 10, c11.y0 + 16, b1, txtMain, 1.0f);
                 snprintf(b2, sizeof(b2), "%d Hz", p.dispMonHz);
-                w2 = fSmall.measureWidth(b2);
-                drawText(fSmall, c11.x1 - 10 - w2, c11.y0 + 18, b2, txtMuted, 1.0f);
+                w2 = fMicro.measureWidth(b2);
+                drawText(fMicro, c11.x1 - 10 - w2, c11.y0 + 5, b2, txtDim, 0.95f);
+                w2 = fMicro.measureWidth(hudTxt);
+                drawText(fMicro, c11.x1 - 10 - w2, c11.y0 + 20, hudTxt, hudCol, 1.0f);
             } else {
                 drawText(fMicro, c00.x0 + 10, c00.y0 + 4, "STATUS", txtDim, 1.0f);
                 snprintf(b1, sizeof(b1), "FG OFF  \x03  %.0f FPS", p.baseFps);
@@ -1464,9 +1498,15 @@ private:
             if (p.fgActive) snprintf(mainTxt, sizeof(mainTxt), "%d\x02  \x03  %.0f \x01 %.0f FPS  \x03  %s", p.activeMult, p.baseFps, p.outFps, msBuf);
             else            snprintf(mainTxt, sizeof(mainTxt), "FG OFF  \x03  %.0f FPS", p.baseFps);
         } else if (p.fgActive) {
+            const float rMult = (p.baseFps > 1.0f && p.outFps > 1.0f) ? (p.outFps / p.baseFps) : 0.0f;
+            const bool mWarn = (p.activeMult >= 2 && p.baseFps > 5.0f && rMult < ((float)p.activeMult * 0.80f));
+            if (mWarn) badgeFill = UiColor::rgb(196, 48, 48);
             if (p.selectedMode == 0) snprintf(badge, sizeof(badge), "DFG %d\x02", p.activeMult);
             else                     snprintf(badge, sizeof(badge), "%d\x02", p.activeMult);
-            snprintf(mainTxt, sizeof(mainTxt), "%.0f \x01 %.0f FPS  \x03  MLFG %s", p.baseFps, p.outFps, msBuf);
+            if (rMult > 0.05f)
+                snprintf(mainTxt, sizeof(mainTxt), "%.0f \x01 %.0f (%.2f\x02)  \x03  %s  \x03  %s", p.baseFps, p.outFps, rMult, msBuf, hudStatusShort(p.hudStatus));
+            else
+                snprintf(mainTxt, sizeof(mainTxt), "%.0f \x01 %.0f FPS  \x03  %s  \x03  %s", p.baseFps, p.outFps, msBuf, hudStatusShort(p.hudStatus));
         } else {
             snprintf(badge, sizeof(badge), "FG OFF");
             snprintf(mainTxt, sizeof(mainTxt), "%.0f FPS  \x03  MLFG -- ms", p.baseFps);

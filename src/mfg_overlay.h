@@ -1071,7 +1071,8 @@ public:
         int collectLogState = 0,
         int activeRdna2Int8 = -1,
         int activeNeuralScalePct = 0,
-        int knownTransferFunc = -1)
+        int knownTransferFunc = -1,
+        int hudStatus = 0)
     {
         m_benchRecVisual = benchRec;
         if (!dev || !cl || !backBuffer || !shouldDraw()) return;
@@ -1176,6 +1177,7 @@ public:
             mp.jitterMs = jitterMs;
             mp.mlfgGpuMs = mlfgGpuMs;
             mp.gpuUtilPct = gpuUtilPct;
+            mp.hudStatus = hudStatus;
             mp.collectLogState = collectLogState;
             mp.showLogToast = showLogToast;
             mp.logFeedResult = m_logFeedResult;
@@ -1342,16 +1344,18 @@ public:
             writeRow(cb, 4u + rOff, line);
 
             if (fgActive) {
+                const float realMult = (baseFps > 1.0f && outFps > 1.0f) ? (outFps / baseFps) : 0.0f;
+                const char* hudTag = (hudStatus == 1) ? "OK" : (hudStatus == 2 ? "FBCK" : (hudStatus == 4 ? "FIX" : (hudStatus == 3 ? "CHK" : "OFF")));
                 snprintf(line, sizeof(line), "BASE: %5.1f FPS   |  %5.1f MS", baseFps, baseMs);
                 writeRow(cb, 5u + rOff, line);
-                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %5.1f MS  [%dX]", outFps, outMs, activeMult);
+                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %.2fX [%dX]  %4.1fMS", outFps, realMult, activeMult, outMs);
                 writeRow(cb, 6u + rOff, line);
                 snprintf(line, sizeof(line), "JIT : %5.2f MS    |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
                 writeRow(cb, 7u + rOff, line);
                 if (mlfgGpuMs > 0.05f) {
-                    snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  MON : %3d HZ", mlfgGpuMs, dispMonHz);
+                    snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  HUD:%-4s  %3dHZ", mlfgGpuMs, hudTag, dispMonHz);
                 } else {
-                    snprintf(line, sizeof(line), "MLFG:   --  MS    |  MON : %3d HZ", dispMonHz);
+                    snprintf(line, sizeof(line), "MLFG:   --  MS    |  HUD:%-4s  %3dHZ", hudTag, dispMonHz);
                 }
                 writeRow(cb, 8u + rOff, line);
             } else {
@@ -1597,6 +1601,7 @@ private:
         mix((uint64_t)(int)lroundf(p.jitterMs * 100.0f));
         mix((uint64_t)(int)lroundf(p.mlfgGpuMs * 100.0f));
         mix((uint64_t)(int)lroundf(p.gpuUtilPct));
+        mix((uint64_t)p.hudStatus);
         return h;
     }
 

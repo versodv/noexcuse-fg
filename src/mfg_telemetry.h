@@ -195,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.5.5-preview.3";
+    std::string versionStr = "1.5.5.5-preview.4";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -240,19 +240,24 @@ struct GraphicsProfile {
 };
 
 // Hardware DX12 GPU Timestamp Ring for exact MLFG + pass190 GPU execution duration (zero CPU stall!)
+// Supports BOTH D3D12_COMMAND_LIST_TYPE_DIRECT (Async=OFF) and D3D12_COMMAND_LIST_TYPE_COMPUTE (Async=ON, e.g. Cyberpunk 2077).
 struct GpuTimestampProfiler {
     static constexpr UINT SLOTS = 16;
+    static constexpr uint64_t HARVEST_LAG = 8ULL; // 8-frame lag guarantees Async Compute completion with zero CPU wait
     std::atomic<bool>  enabled{true};
     std::mutex         tsMtx;
     ID3D12Device*      dev = nullptr;
     ID3D12QueryHeap*   heap = nullptr;
     ID3D12Resource*    readback = nullptr;
     uint64_t*          mapped = nullptr;
-    uint64_t           gpuFreqHz = 0;
+    uint64_t           directFreqHz = 0;
+    uint64_t           computeFreqHz = 0;
+    bool               computeFreqProbed = false;
     uint64_t           seq = 0;
     uint32_t           lastSlot = 0;
     uint32_t           heapGen = 0;
     bool               slotArmed[SLOTS] = {};
+    bool               slotIsCompute[SLOTS] = {};
     double             emaMlfgGpuMs = 0.0;
     std::atomic<float> liveMlfgGpuMs{0.0f};
     bool               initFailed = false;
@@ -272,24 +277,51 @@ struct GpuTimestampProfiler {
         if (readback) { readback->Release(); readback = nullptr; }
         if (heap)     { heap->Release();     heap = nullptr; }
         dev = nullptr;
-        gpuFreqHz = 0;
+        directFreqHz = 0;
+        computeFreqHz = 0;
+        computeFreqProbed = false;
         seq = 0;
         emaMlfgGpuMs = 0.0;
         liveMlfgGpuMs.store(0.0f, std::memory_order_relaxed);
         memset(slotArmed, 0, sizeof(slotArmed));
+        memset(slotIsCompute, 0, sizeof(slotIsCompute));
         initFailed = false;
     }
 
-    bool ensureInitLocked(ID3D12Device* d, ID3D12CommandQueue* freqQueue) {
+    uint64_t queryComputeFreqOnceLocked(ID3D12Device* d) {
+        if (computeFreqProbed) return computeFreqHz;
+        computeFreqProbed = true;
+        if (!d) return 0;
+        D3D12_COMMAND_QUEUE_DESC qd = {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        qd.NodeMask = 0;
+        ID3D12CommandQueue* tmpQ = nullptr;
+        if (SUCCEEDED(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&tmpQ))) && tmpQ) {
+            UINT64 f = 0;
+            if (SUCCEEDED(tmpQ->GetTimestampFrequency(&f)) && f >= 1000000ULL) {
+                computeFreqHz = (uint64_t)f;
+            }
+            tmpQ->Release();
+        }
+        return computeFreqHz;
+    }
+
+    bool ensureInitLocked(ID3D12Device* d, ID3D12CommandQueue* freqQueue, bool isCompute) {
         if (!d || initFailed) return false;
         if (dev && dev != d) releaseLocked();
-        if (freqQueue && gpuFreqHz == 0) {
+        if (freqQueue && directFreqHz == 0) {
             UINT64 f = 0;
             if (SUCCEEDED(freqQueue->GetTimestampFrequency(&f)) && f >= 1000000ULL) {
-                gpuFreqHz = (uint64_t)f;
+                directFreqHz = (uint64_t)f;
             }
         }
-        if (heap && readback && mapped) return (gpuFreqHz >= 1000000ULL);
+        if (isCompute && computeFreqHz == 0) {
+            queryComputeFreqOnceLocked(d);
+        }
+        const uint64_t activeFreq = isCompute ? (computeFreqHz ? computeFreqHz : directFreqHz) : directFreqHz;
+        if (heap && readback && mapped) return (activeFreq >= 1000000ULL);
 
         D3D12_QUERY_HEAP_DESC qhd = {};
         qhd.Type  = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -319,26 +351,28 @@ struct GpuTimestampProfiler {
         }
         // Never CPU-write (memset) into D3D12_HEAP_TYPE_READBACK (D3D12 spec violation); slotArmed[] guards uninitialized slots
         dev = d;
-        return (gpuFreqHz >= 1000000ULL);
+        return (activeFreq >= 1000000ULL);
     }
 
     // Begin GPU timestamp on `cl` right before AMD MLFG dispatch; returns packed (heapGen<<8)|slot or -1 if skipped
     int beginMlfg(ID3D12Device* d, ID3D12CommandQueue* freqQueue, ID3D12GraphicsCommandList* cl) {
         if (!enabled.load(std::memory_order_relaxed)) return -1;
         if (!cl) return -1;
-        // Restrict to DIRECT CL matching freqQueue's clock domain & presentQueue drain lifetime (prevents Async Compute ResizeBuffers UAF!)
-        if (cl->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return -1;
+        const D3D12_COMMAND_LIST_TYPE clType = cl->GetType();
+        if (clType != D3D12_COMMAND_LIST_TYPE_DIRECT && clType != D3D12_COMMAND_LIST_TYPE_COMPUTE) return -1;
+        const bool isCompute = (clType == D3D12_COMMAND_LIST_TYPE_COMPUTE);
         std::lock_guard<std::mutex> lk(tsMtx);
-        if (!ensureInitLocked(d, freqQueue)) return -1;
+        if (!ensureInitLocked(d, freqQueue, isCompute)) return -1;
 
-        // Harvest a 6-frames-old slot (guaranteed completed on GPU, ZERO wait!)
-        if (seq >= 6ULL) {
-            UINT oldSlot = (UINT)((seq - 6ULL) % SLOTS);
-            if (slotArmed[oldSlot] && mapped && gpuFreqHz >= 1000000ULL) {
+        // Harvest an 8-frames-old slot (guaranteed completed on BOTH Direct & Async Compute queues, ZERO wait!)
+        if (seq >= HARVEST_LAG) {
+            UINT oldSlot = (UINT)((seq - HARVEST_LAG) % SLOTS);
+            const uint64_t oldFreq = slotIsCompute[oldSlot] ? (computeFreqHz ? computeFreqHz : directFreqHz) : directFreqHz;
+            if (slotArmed[oldSlot] && mapped && oldFreq >= 1000000ULL) {
                 uint64_t t0 = mapped[oldSlot * 2u + 0u];
                 uint64_t t1 = mapped[oldSlot * 2u + 1u];
                 if (t1 > t0) {
-                    double ms = 1000.0 * double(t1 - t0) / double(gpuFreqHz);
+                    double ms = 1000.0 * double(t1 - t0) / double(oldFreq);
                     if (ms >= 0.05 && ms <= 45.0) {
                         if (emaMlfgGpuMs <= 0.01) emaMlfgGpuMs = ms;
                         else emaMlfgGpuMs = emaMlfgGpuMs * 0.85 + ms * 0.15;
@@ -351,6 +385,7 @@ struct GpuTimestampProfiler {
 
         UINT slot = (UINT)(seq % SLOTS);
         seq++;
+        slotIsCompute[slot] = isCompute;
         cl->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u + 0u);
         lastSlot = slot;
         return (int)(((heapGen & 0xFFFFu) << 8) | (slot & 0xFFu));
@@ -441,7 +476,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.5.5-preview.3", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.5.5-preview.4", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -1172,8 +1207,8 @@ public:
         return true;
     }
 
-    void releaseGpu() {
-        gpuTs.release();
+    void releaseGpu(bool releaseTs = true) {
+        if (releaseTs) gpuTs.release();
         IDXGIAdapter3* toRel = nullptr;
         {
             std::lock_guard<std::mutex> lk(mtx);

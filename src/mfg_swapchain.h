@@ -239,13 +239,16 @@ struct EngineState {
     IDXGISwapChain4*    proxySC = nullptr;
     IDXGISwapChain4*    realSC = nullptr;
     ID3D12CommandQueue* presentQueue = nullptr;
+    ID3D12CommandQueue* scGameQueue = nullptr; // non-owning; diagnostic check for sameAsGameQueue
     ID3D12Device*       presentDev = nullptr;
     HWND                gameHwnd = nullptr;
     std::atomic<bool>   realScCanTear{false};
     std::atomic<bool>   realScIsFullscreen{false};
     std::atomic<bool>   tearingOverrideBlocked{false};
+    bool                highPrioPresentQueue = true;
+    std::atomic<bool>   tearFreeMailbox{false};
 
-    // 8-slot non-stalling CommandAllocator ring on presentQueue
+    // 48-slot non-stalling CommandAllocator ring on presentQueue
     ID3D12CommandAllocator*    cmdAlloc[CMD_RING_SLOTS] = {};
     ID3D12GraphicsCommandList* cmdList[CMD_RING_SLOTS] = {};
     UINT64                     cmdFenceVal[CMD_RING_SLOTS] = {};
@@ -369,8 +372,9 @@ struct EngineState {
     HRESULT (STDMETHODCALLTYPE *origProxyPresent1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) = nullptr;
     void**  hookedProxyVt = nullptr;
 
-    // Temporary hook for IDXGIFactory2::CreateSwapChainForHwnd
+    // Temporary hooks for IDXGIFactory2::CreateSwapChainForHwnd and ID3D12Device::CreateCommandQueue
     HRESULT (STDMETHODCALLTYPE *origCreateScForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**) = nullptr;
+    HRESULT (STDMETHODCALLTYPE *origCreateCommandQueue)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**) = nullptr;
 
     // Persistent thread-safe CL vtable hooks for pass190 multi-t execution (filtered STRICTLY by curDispatchCl!)
     // CRITICAL:
@@ -495,11 +499,14 @@ struct EngineState {
     bool                 diagInspPending = false;
     uint64_t             diagInspSeq = 0;
 
-    // Automatic broken/black HUDLess watchdog (zero overhead after first healthy check!)
+    // Automatic broken/black HUDLess watchdog with hysteresis & exact-zero dark-scene protection
+    // hudlessGuardStatus: 0=OFF, 1=OK (verified non-black), 2=FALLBACK (switched to presentColor), 3=CHECK, 4=FIX (presentCb HUD-Fix)
     std::atomic<bool>    hudlessCurrentlyAttached{false};
     std::atomic<bool>    autoDisableHudless{false};
+    std::atomic<int>     hudlessGuardStatus{0};
     bool                 hudlessGuardChecked = false;
     int                  hudlessGuardBlackStreak = 0;
+    int                  hudlessGuardOkStreak = 0;
 
     // Cross-engine state tracking: explicit FFX transfer function (0=SDR, 1=PQ, 2=scRGB, -1=unknown)
     // and actual DXGI SwapChain buffer count after fallback-aware creation/resize.
@@ -1082,13 +1089,20 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.5-preview.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.5-preview.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
     g_mfg.iniPath = iniPath;
     g_mfg.pacingDiagEnabled = enablePacingDiag;
     g_mfg.hudFixEnabled = (GetPrivateProfileIntA("Settings", "HudFix", 1, iniPath.c_str()) != 0);
+    g_mfg.highPrioPresentQueue = (GetPrivateProfileIntA("Settings", "HighPriorityPresentQueue", 1, iniPath.c_str()) != 0);
+    g_mfg.tearFreeMailbox.store(GetPrivateProfileIntA("Settings", "TearFree", 0, iniPath.c_str()) != 0, std::memory_order_release);
+    if (g_mfg.log) {
+        g_mfg.log("[RDNA-MLFG] MFG Options: HighPriorityPresentQueue=%d TearFree=%d\n",
+            g_mfg.highPrioPresentQueue ? 1 : 0,
+            g_mfg.tearFreeMailbox.load(std::memory_order_relaxed) ? 1 : 0);
+    }
     g_mfg.overlay.setInputBlockEnabled(blockInputInMenu);
     {
         char kbuf[32] = {};
@@ -1180,6 +1194,11 @@ static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDev
 static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
 static void onTeleFgConfigure(bool asyncW, bool hudless) {
     g_mfg.hudlessCurrentlyAttached.store(hudless, std::memory_order_release);
+    int st = 0;
+    if (g_mfg.autoDisableHudless.load(std::memory_order_acquire)) st = 2; // FALLBACK
+    else if (hudless) st = g_mfg.hudlessGuardChecked ? 1 : 3;             // OK or CHECK
+    else if (g_mfg.hasPresentCb.load(std::memory_order_relaxed) && g_mfg.hudFixEnabled) st = 4; // HUD-FIX
+    g_mfg.hudlessGuardStatus.store(st, std::memory_order_release);
     g_mfg.tele.onFgConfigure(asyncW, hudless);
 }
 static bool shouldAutoDisableHudless() { return g_mfg.autoDisableHudless.load(std::memory_order_acquire); }
@@ -1436,7 +1455,9 @@ static void releasePresentGpuResources() {
     drainPresentQueueGpu();
     stopDiagProbes();
     g_mfg.overlay.releaseGpu();
-    g_mfg.tele.gpuTs.release();
+    // NOTE: Do NOT release g_mfg.tele.gpuTs here during ResizeBuffers — the 256 B device-level
+    // timestamp heap/readback is SwapChain/resolution-independent and may still be referenced by
+    // an in-flight Async Compute MLFG command list! It is safely released in finishDestroyContext().
     releaseExtraTextures();
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
@@ -1502,7 +1523,7 @@ static void waitForActiveDispatchesZero(DWORD maxMs) {
 static void releaseAllPresentObjects() {
     g_mfg.overlay.detachInputBlocker();
     releasePresentGpuResources();
-    g_mfg.tele.releaseGpu();
+    g_mfg.tele.releaseGpu(/*releaseTs=*/g_mfg.ctxPsos.empty());
     g_mfg.lastFgDevice.store(nullptr, std::memory_order_release);
     if (g_mfg.hudPso)     { g_mfg.hudPso->Release();     g_mfg.hudPso = nullptr; }
     if (g_mfg.hudRootSig) { g_mfg.hudRootSig->Release(); g_mfg.hudRootSig = nullptr; }
@@ -1936,6 +1957,7 @@ static void beginDestroyContext(void* ctx) {
 static void finishDestroyContext(void* ctx) {
     if (!ctx) return;
     std::unique_ptr<EngineState::ContextPsos> toRelease;
+    bool allContextsGone = false;
     {
         std::lock_guard<std::mutex> lk(g_mfg.mtx);
         auto it = g_mfg.ctxPsos.find(ctx);
@@ -1952,16 +1974,22 @@ static void finishDestroyContext(void* ctx) {
         g_mfg.hasAnyNeuralScaleCtx.store(anySc, std::memory_order_release);
         g_mfg.hotSwapPsoOverrideActive.store(anyOv, std::memory_order_release);
         if (g_mfg.ctxPsos.empty()) {
+            allContextsGone = true;
             g_mfg.lastFgDevice.store(nullptr, std::memory_order_release);
             g_mfg.lastKnownTransferFunc.store(-1, std::memory_order_release);
             g_mfg.hudlessGuardChecked = false;
             g_mfg.hudlessGuardBlackStreak = 0;
+            g_mfg.hudlessGuardOkStreak = 0;
             g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+            g_mfg.hudlessGuardStatus.store(0, std::memory_order_release);
         }
     }
-    if (toRelease) {
+    if (toRelease || allContextsGone) {
         waitForActiveDispatchesZero(500);
-        releaseContextPsos(*toRelease);
+        if (toRelease) releaseContextPsos(*toRelease);
+        // Safe to release device-level timestamp heap/readback now: AMD's origDestroyContext() has already
+        // finished draining both Direct and Async Compute queues before finishDestroyContext() runs!
+        if (allContextsGone) g_mfg.tele.gpuTs.release();
     }
 }
 
@@ -2673,7 +2701,8 @@ static void submitSubFrameBlitAsync(
             g_mfg.tele.collectLogState.load(std::memory_order_relaxed),
             g_mfg.activeRdna2Int8.load(std::memory_order_relaxed),
             g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed),
-            g_mfg.lastKnownTransferFunc.load(std::memory_order_relaxed));
+            g_mfg.lastKnownTransferFunc.load(std::memory_order_relaxed),
+            g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed));
     }
 
     submitPresentCmdAsync(slot);
@@ -2940,6 +2969,7 @@ static const char kDiagInspHlsl[] =
     "  float aC = hudA(c1, ui);\n"
     "  uint hiCnt = 0u;\n"
     "  uint rgb1Lit = 0u;\n"
+    "  uint rgb1Any = 0u;\n"
     "  uint uiLit = 0u;\n"
     "  float maxF = 0.0f;\n"
     "  [unroll] for (uint gy = 1u; gy <= 5u; ++gy) {\n"
@@ -2947,7 +2977,9 @@ static const char kDiagInspHlsl[] =
     "      int2 p = int2((W * gx) / 6u, (H * gy) / 6u);\n"
     "      float3 p1 = t2_rgb1.Load(int3(p, 0)).rgb;\n"
     "      float3 pu = t7_ui.Load(int3(p, 0)).rgb;\n"
-    "      if (max(p1.r, max(p1.g, p1.b)) > 0.004f) rgb1Lit++;\n"
+    "      float m1 = max(p1.r, max(p1.g, p1.b));\n"
+    "      if (m1 > 0.004f)  rgb1Lit++;\n"
+    "      if (m1 > 0.0002f) rgb1Any++;\n"
     "      if (max(pu.r, max(pu.g, pu.b)) > 0.015f) uiLit++;\n"
     "      float a = hudA(p1, pu);\n"
     "      if (a >= 0.999f) hiCnt++;\n"
@@ -2959,14 +2991,14 @@ static const char kDiagInspHlsl[] =
     "  Out.Store4(0,  uint4(renderSize.x, renderSize.y, displaySize.x, displaySize.y));\n"
     "  Out.Store4(16, uint4((uint)reset, tf, (uint)hudAtt, (uint)flags));\n"
     "  Out.Store4(32, asuint(float4(rectMin.x, rectMin.y, rectMax.x, rectMax.y)));\n"
-    "  Out.Store4(48, uint4(W, H, hiCnt | (uiLit << 8u) | (rgb1Lit << 16u), asuint(aC)));\n"
+    "  Out.Store4(48, uint4(W, H, hiCnt | (uiLit << 8u) | (rgb1Lit << 16u) | (rgb1Any << 24u), asuint(aC)));\n"
     "  Out.Store4(64, asuint(float4(c0.r, c0.g, c0.b, maxF)));\n"
     "  Out.Store4(80, asuint(float4(c1.r, c1.g, c1.b, f0.x)));\n"
     "  Out.Store4(96, asuint(float4(ui.r, ui.g, ui.b, f0.y)));\n"
     "  Out.Store4(112, asuint(float4(f1.x, f1.y, minMaxLum.x, minMaxLum.y)));\n"
     "}\n";
 
-static void runDiagPass190Inspector(
+static bool runDiagPass190Inspector(
     ID3D12Device* dev,
     ID3D12GraphicsCommandList* cl,
     D3D12_GPU_DESCRIPTOR_HANDLE srvTableGpu,
@@ -2980,11 +3012,11 @@ static void runDiagPass190Inspector(
     const bool wantGuard = !g_mfg.hudlessGuardChecked &&
                            g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                            !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
-    if ((!g_mfg.pacingDiagEnabled && !wantGuard) || g_mfg.diagInspFailed || !dev || !cl) return;
+    if ((!g_mfg.pacingDiagEnabled && !wantGuard) || g_mfg.diagInspFailed || !dev || !cl) return false;
     const uint64_t seq = ++g_mfg.diagInspSeq;
     const bool hitDiag  = g_mfg.pacingDiagEnabled && (seq == 15ULL || (seq % 120ULL) == 0ULL);
-    const bool hitGuard = wantGuard && (seq == 30ULL || (seq > 30ULL && (seq % 60ULL) == 0ULL && seq <= 3600ULL));
-    if (!hitDiag && !hitGuard) return;
+    const bool hitGuard = wantGuard && (seq == 30ULL || (seq > 30ULL && (seq % 90ULL) == 0ULL && seq <= 18000ULL));
+    if (!hitDiag && !hitGuard) return false;
 
     if (g_mfg.diagInspPending && g_mfg.diagInspRb) {
         const uint32_t* u = nullptr;
@@ -2994,29 +3026,39 @@ static void runDiagPass190Inspector(
             const uint32_t hiCnt   = (u[14] & 0xFFu);
             const uint32_t uiLit   = ((u[14] >> 8u) & 0xFFu);
             const uint32_t rgb1Lit = ((u[14] >> 16u) & 0xFFu);
+            const uint32_t rgb1Any = ((u[14] >> 24u) & 0xFFu);
             const int hudAtt = (int)u[6];
             if (wantGuard && hudAtt != 0) {
                 const bool isReset = ((int)u[4] != 0);
                 const float maxFlow = f[19];
-                if (rgb1Lit >= 1u) {
-                    // HUDLess has valid non-black scene pixels -> healthy! Stop checking permanently.
-                    g_mfg.hudlessGuardChecked = true;
-                    g_mfg.hudlessGuardBlackStreak = 0;
-                } else if (uiLit >= 10u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.008f) {
-                    // Active non-reset moving scene (above MLFG ~0.002 zero-input flow noise floor,
-                    // skipping static black loading screens/logos): presentColor (hudUi) is brightly lit
-                    // on >=10/25 grid points while HUDLess (rgb1) is 0/25 pure black!
+                if (rgb1Any >= 1u) {
+                    // Even a single dark-night/HDR10 pixel >0.0002f proves HUDLess is genuinely populated (not all-black)!
+                    // Apply hysteresis decay on blackStreak and confirm OK after 2 samples (or 1 lit sample >=2/25).
+                    g_mfg.hudlessGuardBlackStreak = std::max(0, g_mfg.hudlessGuardBlackStreak - 2);
+                    g_mfg.hudlessGuardOkStreak++;
+                    if (rgb1Lit >= 2u || g_mfg.hudlessGuardOkStreak >= 2) {
+                        g_mfg.hudlessGuardChecked = true;
+                        g_mfg.hudlessGuardBlackStreak = 0;
+                        g_mfg.hudlessGuardStatus.store(1, std::memory_order_release); // OK
+                    }
+                } else if (uiLit >= 10u && hiCnt >= 20u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.008f) {
+                    // Exact 0.0000 across all 25 grid points (rgb1Any==0) while presentColor is brightly lit (>=10/25)
+                    // and hudAlpha>=0.999 across >=20/25 points during active non-reset motion -> broken all-black HUDLess!
+                    g_mfg.hudlessGuardOkStreak = 0;
                     g_mfg.hudlessGuardBlackStreak++;
-                    if (g_mfg.hudlessGuardBlackStreak >= 3) {
+                    if (g_mfg.hudlessGuardBlackStreak >= 4) {
                         g_mfg.autoDisableHudless.store(true, std::memory_order_release);
+                        g_mfg.hudlessGuardStatus.store(2, std::memory_order_release); // FALLBACK
                         g_mfg.hudlessGuardChecked = true;
                         if (g_mfg.log) {
-                            g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detected broken all-black HUDLess texture (rgb1=0/25 lit vs presentColor=%u/25 lit, maxFlow=%.4f, hudAlpha>=0.99=%u/25) -> automatically switching to presentColor for true MLFG interpolation!\n",
+                            g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detected broken exact-zero HUDLess texture (rgb1Any=0/25 vs presentColor=%u/25 lit, maxFlow=%.4f, hudAlpha>=0.99=%u/25) -> switching to presentColor fallback for true MLFG interpolation!\n",
                                 uiLit, maxFlow, hiCnt);
                         }
                     }
-                } else if (uiLit < 10u || isReset || !(std::isfinite(maxFlow) && maxFlow > 0.008f)) {
-                    g_mfg.hudlessGuardBlackStreak = 0;
+                } else {
+                    // Ambiguous frame (loading/static/reset): hysteresis decay rather than instant wipe or runaway
+                    g_mfg.hudlessGuardOkStreak = 0;
+                    if (g_mfg.hudlessGuardBlackStreak > 0) g_mfg.hudlessGuardBlackStreak--;
                 }
             }
             if (g_mfg.pacingDiagEnabled && g_mfg.log) {
@@ -3031,11 +3073,15 @@ static void runDiagPass190Inspector(
             g_mfg.diagInspRb->Unmap(0, &wr);
         }
         g_mfg.diagInspPending = false;
-        if (!g_mfg.pacingDiagEnabled && g_mfg.hudlessGuardChecked) return;
+        if (!g_mfg.pacingDiagEnabled && g_mfg.hudlessGuardChecked) return false;
     }
-    if (!g_mfg.pacingDiagEnabled && seq >= 3600ULL) {
+    if (!g_mfg.pacingDiagEnabled && seq >= 18000ULL) {
         g_mfg.hudlessGuardChecked = true;
-        return;
+        if (g_mfg.hudlessCurrentlyAttached.load(std::memory_order_relaxed) &&
+            !g_mfg.autoDisableHudless.load(std::memory_order_relaxed)) {
+            g_mfg.hudlessGuardStatus.store(1, std::memory_order_release);
+        }
+        return false;
     }
 
     if (!g_mfg.diagInspPso || g_mfg.diagInspDev != dev) {
@@ -3050,7 +3096,7 @@ static void runDiagPass190Inspector(
         HMODULE hc = LoadLibraryExA("d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!hc) hc = LoadLibraryA("d3dcompiler_47.dll");
         auto pCompile = hc ? (PfnD3DCompile)GetProcAddress(hc, "D3DCompile") : nullptr;
-        if (!pCompile) { g_mfg.diagInspFailed = true; return; }
+        if (!pCompile) { g_mfg.diagInspFailed = true; return false; }
         ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
         HRESULT hr = pCompile(kDiagInspHlsl, sizeof(kDiagInspHlsl) - 1, "noexcuse_insp", nullptr, nullptr,
                               "main", "cs_5_0", 0, 0, &cs, &err);
@@ -3058,7 +3104,7 @@ static void runDiagPass190Inspector(
             if (FAILED(hr) && g_mfg.log) g_mfg.log("[RDNA-MLFG] [PASS190-INSPECT] compile err: %s\n", (const char*)err->GetBufferPointer());
             err->Release();
         }
-        if (FAILED(hr) || !cs) { g_mfg.diagInspFailed = true; return; }
+        if (FAILED(hr) || !cs) { g_mfg.diagInspFailed = true; return false; }
 
         D3D12_DESCRIPTOR_RANGE srvRange = {};
         srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -3078,17 +3124,17 @@ static void runDiagPass190Inspector(
         ID3DBlob* sig = nullptr; ID3DBlob* serr = nullptr;
         hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
         if (serr) serr->Release();
-        if (FAILED(hr) || !sig) { cs->Release(); g_mfg.diagInspFailed = true; return; }
+        if (FAILED(hr) || !sig) { cs->Release(); g_mfg.diagInspFailed = true; return false; }
         hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_mfg.diagInspRs));
         sig->Release();
-        if (FAILED(hr) || !g_mfg.diagInspRs) { cs->Release(); g_mfg.diagInspFailed = true; return; }
+        if (FAILED(hr) || !g_mfg.diagInspRs) { cs->Release(); g_mfg.diagInspFailed = true; return false; }
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
         pd.pRootSignature = g_mfg.diagInspRs;
         pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
         hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_mfg.diagInspPso));
         cs->Release();
-        if (FAILED(hr) || !g_mfg.diagInspPso) { g_mfg.diagInspFailed = true; return; }
+        if (FAILED(hr) || !g_mfg.diagInspPso) { g_mfg.diagInspFailed = true; return false; }
 
         D3D12_HEAP_PROPERTIES dhp = { D3D12_HEAP_TYPE_DEFAULT };
         D3D12_HEAP_PROPERTIES rhp = { D3D12_HEAP_TYPE_READBACK };
@@ -3099,12 +3145,12 @@ static void runDiagPass190Inspector(
         bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if (FAILED(dev->CreateCommittedResource(&dhp, D3D12_HEAP_FLAG_NONE, &bd,
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_mfg.diagInspGpu)))) {
-            g_mfg.diagInspFailed = true; return;
+            g_mfg.diagInspFailed = true; return false;
         }
         bd.Flags = D3D12_RESOURCE_FLAG_NONE;
         if (FAILED(dev->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &bd,
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_mfg.diagInspRb)))) {
-            g_mfg.diagInspFailed = true; return;
+            g_mfg.diagInspFailed = true; return false;
         }
         g_mfg.diagInspDev = dev;
     }
@@ -3132,6 +3178,7 @@ static void runDiagPass190Inspector(
     cl->ResourceBarrier(1, &b2);
 
     g_mfg.diagInspPending = true;
+    return true;
 }
 
 static bool tryFusedMultiDispatch(
@@ -3317,6 +3364,32 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         const EngineState::Pass190Set* ps = nullptr;
         if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
+        if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult <= 2 &&
+            (g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
+                                         !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) &&
+            cp && cp->fgDevice && cp->multiDescInc > 0 &&
+            g_mfg.curAmdRootSig && g_mfg.curAmdRootTbl[1] >= g_mfg.curAmdHeapGpu && g_mfg.curAmdCbv[2] != 0)
+        {
+            // 2X mode Auto-HUDLess Guard: execute AMD's stock 2X pass190 untouched, then inspect t1..t7 directly
+            // from AMD's active descriptor heap (once every 90 frames until HUDLess is verified OK or FALLBACK!).
+            dispFn(cl, gx, gy, gz);
+            auto psoFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)     : g_mfg.origSetPSO.load(std::memory_order_relaxed);
+            auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
+            auto setRootTblFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootTbl.load(std::memory_order_acquire) : g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
+            auto cbvFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetCBV.load(std::memory_order_acquire)     : g_mfg.origSetCBV.load(std::memory_order_relaxed);
+            if (runDiagPass190Inspector(cp->fgDevice, cl, {g_mfg.curAmdRootTbl[1] + 1ULL * cp->multiDescInc}, g_mfg.curAmdCbv[2],
+                                        setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn)) {
+                ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
+                    ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
+                setRootSigFn(cl, g_mfg.curAmdRootSig);
+                psoFn(cl, psoT50);
+                setRootTblFn(cl, 0, {g_mfg.curAmdRootTbl[0]});
+                setRootTblFn(cl, 1, {g_mfg.curAmdRootTbl[1]});
+                cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
+                cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
+            }
+            return;
+        }
         if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult >= 3) {
             auto psoFn = (matchedOv >= 0)
                 ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
@@ -4301,11 +4374,13 @@ static HRESULT handleRealPresent(
         const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
         const LARGE_INTEGER tG0 = enterQpc;
 
-        const bool canInjectTearing = g_mfg.realScCanTear.load(std::memory_order_acquire) &&
+        const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) || (syncInterval > 0);
+        const bool canInjectTearing = !wantTearFree &&
+                                      g_mfg.realScCanTear.load(std::memory_order_acquire) &&
                                       !g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
                                       !g_mfg.tearingOverrideBlocked.load(std::memory_order_acquire);
-        const UINT baseSubFlags = (flags & DXGI_PRESENT_ALLOW_TEARING);
-        UINT subFlags = (baseSubFlags == 0 && canInjectTearing) ? DXGI_PRESENT_ALLOW_TEARING : baseSubFlags;
+        const UINT baseSubFlags = wantTearFree ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : (flags & DXGI_PRESENT_ALLOW_TEARING);
+        UINT subFlags = (!wantTearFree && baseSubFlags == 0 && canInjectTearing) ? DXGI_PRESENT_ALLOW_TEARING : baseSubFlags;
         auto presentSubFrame = [&](UINT& useFl) -> HRESULT {
             HRESULT h = callOrig(0, useFl);
             if (h == DXGI_ERROR_INVALID_CALL && (useFl & DXGI_PRESENT_ALLOW_TEARING) && baseSubFlags == 0) {
@@ -4459,10 +4534,11 @@ static HRESULT handleRealPresent(
         g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
     }
     const bool fgVsyncBypass = fgActive && (g_mfg.multiplier.load(std::memory_order_relaxed) >= 2);
+    const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) || (syncInterval > 0);
     const UINT useSi = (fgVsyncBypass && syncInterval > 0) ? 0 : syncInterval;
-    UINT useFlags = flags;
+    UINT useFlags = wantTearFree ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : flags;
     bool addedTearing = false;
-    if (fgVsyncBypass && useSi == 0 && !(useFlags & DXGI_PRESENT_ALLOW_TEARING) &&
+    if (!wantTearFree && fgVsyncBypass && useSi == 0 && !(useFlags & DXGI_PRESENT_ALLOW_TEARING) &&
         g_mfg.realScCanTear.load(std::memory_order_acquire) &&
         !g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
         !g_mfg.tearingOverrideBlocked.load(std::memory_order_acquire))
@@ -4711,8 +4787,15 @@ static void hookRealSwapChain(IDXGISwapChain4* realSC, ID3D12CommandQueue* prese
             VirtualProtect(vt, 42 * sizeof(void*), oldP, &oldP);
             g_mfg.hookedRealVt = vt;
             if (g_mfg.log) {
-                g_mfg.log("[RDNA-MLFG] MFG: Hooked real DXGI SwapChain=%p queue=%p hwnd=%p realBufs=%u maxLat=%u->%u (hr=0x%08lX)\n",
-                    realSC, presentQueue, hwnd, sd1.BufferCount, prevLat, newLat, hrLat);
+                int qType = -1, qPrio = 0;
+                if (presentQueue) {
+                    D3D12_COMMAND_QUEUE_DESC qd = presentQueue->GetDesc();
+                    qType = (int)qd.Type;
+                    qPrio = qd.Priority;
+                }
+                const int sameGame = (presentQueue && presentQueue == g_mfg.scGameQueue) ? 1 : 0;
+                g_mfg.log("[RDNA-MLFG] MFG: Hooked real DXGI SwapChain=%p queue=%p (type=%d prio=%d sameAsGame=%d) hwnd=%p realBufs=%u maxLat=%u->%u (hr=0x%08lX)\n",
+                    realSC, presentQueue, qType, qPrio, sameGame, hwnd, sd1.BufferCount, prevLat, newLat, hrLat);
             }
         } else if (g_mfg.log) {
             g_mfg.log("[RDNA-MLFG] MFG WARN: VirtualProtect failed on real SwapChain vtable=%p (err=%lu)\n", vt, GetLastError());
@@ -4777,6 +4860,33 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForHwnd(
     return hr;
 }
 
+static thread_local bool tls_inScCreate = false;
+
+static HRESULT STDMETHODCALLTYPE hook_ScCreateCommandQueue(
+    ID3D12Device* dev, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppQueue)
+{
+    if (tls_inScCreate && g_mfg.highPrioPresentQueue && pDesc &&
+        (pDesc->Type == D3D12_COMMAND_LIST_TYPE_DIRECT || pDesc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+        pDesc->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL)
+    {
+        D3D12_COMMAND_QUEUE_DESC mod = *pDesc;
+        mod.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        HRESULT hr = g_mfg.origCreateCommandQueue(dev, &mod, riid, ppQueue);
+        if (SUCCEEDED(hr)) {
+            if (g_mfg.log) {
+                g_mfg.log("[RDNA-MLFG] MFG: Upgraded AMD SwapChain queue (type=%d) priority NORMAL(0) -> HIGH(100) for GPU preemption!\n",
+                    (int)pDesc->Type);
+            }
+            return hr;
+        }
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] MFG: HIGH priority queue (type=%d) failed (hr=0x%08lX), falling back to NORMAL\n",
+                (int)pDesc->Type, hr);
+        }
+    }
+    return g_mfg.origCreateCommandQueue(dev, pDesc, riid, ppQueue);
+}
+
 static bool tryHandleSwapChainCreate(
     void* context, void* desc, const void* memCb,
     uint32_t (*origCreateContext)(void*, void*, const void*),
@@ -4786,17 +4896,20 @@ static bool tryHandleSwapChainCreate(
     for (auto* p = hdr; p != nullptr; p = p->pNext) {
         IDXGIFactory2* fac2 = nullptr;
         IDXGISwapChain4** ppSwapchain = nullptr;
+        ID3D12CommandQueue* gameQueue = nullptr;
         bool matched = false;
 
         if (p->type == DESC_SC_FOR_HWND_DX12) {
             matched = true;
             auto* scd = (FfxCreateSwapChainForHwndDX12*)p;
             ppSwapchain = scd->swapchain;
+            gameQueue = scd->gameQueue;
             if (scd->dxgiFactory) scd->dxgiFactory->QueryInterface(IID_PPV_ARGS(&fac2));
         } else if (p->type == DESC_SC_NEW_DX12) {
             matched = true;
             auto* ncd = (FfxCreateSwapChainNewDX12*)p;
             ppSwapchain = ncd->swapchain;
+            gameQueue = ncd->gameQueue;
             if (ncd->dxgiFactory) ncd->dxgiFactory->QueryInterface(IID_PPV_ARGS(&fac2));
         } else if (p->type == DESC_SC_WRAP_DX12) {
             // CRITICAL: FSR 4.0.2 WRAP_DX12 (0x00030001, e.g. Cyberpunk 2077) calls oldSc->GetParent(IDXGIFactory2),
@@ -4805,6 +4918,7 @@ static bool tryHandleSwapChainCreate(
             matched = true;
             auto* wcd = (FfxCreateSwapChainWrapDX12*)p;
             ppSwapchain = wcd->swapchain;
+            gameQueue = wcd->gameQueue;
             IDXGISwapChain4* oldSc = (wcd->swapchain && *wcd->swapchain) ? *wcd->swapchain : nullptr;
             if (oldSc) {
                 if (FAILED(oldSc->GetParent(IID_PPV_ARGS(&fac2))) || !fac2) {
@@ -4819,28 +4933,55 @@ static bool tryHandleSwapChainCreate(
 
         if (!matched) continue;
 
-        if (fac2) {
-            // Normalize via QI to match the exact IDXGIFactory2 vtable AMD's createFrameinterpolationSwapchainForHwndDX12 calls
-            IDXGIFactory2* fac2qi = nullptr;
-            if (SUCCEEDED(fac2->QueryInterface(IID_PPV_ARGS(&fac2qi))) && fac2qi) {
-                fac2->Release();
-                fac2 = fac2qi;
+        g_mfg.scGameQueue = gameQueue;
+        ID3D12Device* scDev = nullptr;
+        void** devVt = nullptr;
+        DWORD devOldP = 0;
+        decltype(g_mfg.origCreateCommandQueue) savedCreateQ = nullptr;
+        if (g_mfg.highPrioPresentQueue && gameQueue &&
+            SUCCEEDED(gameQueue->GetDevice(IID_PPV_ARGS(&scDev))) && scDev)
+        {
+            devVt = *(void***)scDev;
+            if (devVt && VirtualProtect(&devVt[8], sizeof(void*), PAGE_READWRITE, &devOldP)) {
+                savedCreateQ = (decltype(g_mfg.origCreateCommandQueue))devVt[8];
+                g_mfg.origCreateCommandQueue = savedCreateQ;
+                InterlockedExchangePointer(&devVt[8], (void*)hook_ScCreateCommandQueue);
+            } else {
+                devVt = nullptr;
             }
-            void** vt = *(void***)fac2;
-            DWORD oldP = 0;
-            VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP);
-            auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
-            g_mfg.origCreateScForHwnd = saved;
-            InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
-
-            outRc = origCreateContext(context, desc, memCb);
-
-            InterlockedExchangePointer(&vt[15], (void*)saved);
-            VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
-            fac2->Release();
-        } else {
-            outRc = origCreateContext(context, desc, memCb);
         }
+
+        {
+            ScopedBoolGuard scCreateGuard(tls_inScCreate);
+            if (fac2) {
+                // Normalize via QI to match the exact IDXGIFactory2 vtable AMD's createFrameinterpolationSwapchainForHwndDX12 calls
+                IDXGIFactory2* fac2qi = nullptr;
+                if (SUCCEEDED(fac2->QueryInterface(IID_PPV_ARGS(&fac2qi))) && fac2qi) {
+                    fac2->Release();
+                    fac2 = fac2qi;
+                }
+                void** vt = *(void***)fac2;
+                DWORD oldP = 0;
+                VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP);
+                auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
+                g_mfg.origCreateScForHwnd = saved;
+                InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
+
+                outRc = origCreateContext(context, desc, memCb);
+
+                InterlockedExchangePointer(&vt[15], (void*)saved);
+                VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
+                fac2->Release();
+            } else {
+                outRc = origCreateContext(context, desc, memCb);
+            }
+        }
+
+        if (devVt && savedCreateQ) {
+            InterlockedExchangePointer(&devVt[8], (void*)savedCreateQ);
+            VirtualProtect(&devVt[8], sizeof(void*), devOldP, &devOldP);
+        }
+        if (scDev) scDev->Release();
 
         if (outRc == 0) {
             if (context) g_mfg.scContext = *(void**)context;
@@ -5094,8 +5235,11 @@ static uint32_t dispatchFrameGenMfg(
     const bool needNeuralScale  = g_mfg.hasAnyNeuralScaleCtx.load(std::memory_order_acquire);
     const bool needPsoSwap      = g_mfg.hotSwapPsoOverrideActive.load(std::memory_order_acquire);
     const bool hotSwapRequested = g_mfg.hotSwapPending.load(std::memory_order_acquire);
+    const bool needHudGuard     = !g_mfg.hudlessGuardChecked &&
+                                  g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
+                                  !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
 
-    if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested) || isResetFrame || !contextPtr || !cl || !out0 ||
+    if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard) || isResetFrame || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
         ID3D12Device* tsDev = g_mfg.lastFgDevice.load(std::memory_order_acquire);
@@ -5151,7 +5295,10 @@ static uint32_t dispatchFrameGenMfg(
         const bool wantMfg = (mult >= 3) && ensureExtraTextures(fgDev, out0, mult - 2);
         const bool wantScale = cp->scale.active;
         const bool wantPsoOv = cp->hotSwap.enabled && (cp->hotSwap.activeShaderSet != cp->hotSwap.initShaderSet);
-        if (wantMfg || wantScale || wantPsoOv) {
+        const bool wantGuard = !g_mfg.hudlessGuardChecked &&
+                               g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
+                               !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+        if (wantMfg || wantScale || wantPsoOv || wantGuard) {
             effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
             if (wantMfg && slot >= 0 && hudFixWanted() && ensureHudRawTextures(fgDev)) {
