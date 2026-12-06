@@ -147,10 +147,11 @@ foreach ($name in $runtimeSetupTools) {
 
 # 2. Compile ONLY our original HLSL shaders (zero AMD DLL required!)
 if (!$SkipShaders) {
-    Write-Host "[2/4] Compiling original RDNA 3 HW-WMMA (46 passes), parametric pass190 (11 passes: 2x-6x), & Home overlay..." -ForegroundColor Cyan
+    Write-Host "[2/4] Compiling original RDNA 3 HW-WMMA (54 passes), parametric pass190 (11 passes: 2x-6x), & Home overlay..." -ForegroundColor Cyan
     Invoke-Checked (Join-Path $ToolsDir "gen_rdna3_wmma.exe") @($R3OptDir)
     $r3OptPasses = @(
         4,6,12,14,22,24,
+        26,29,32,35,38,41,44,47,
         50,57,59,63,65,67,69,71,73,75,77,79,
         86,88,92,94,96,98,100,102,104,106,108,
         115,117,119,121,124,127,130,133,136,139,142,145,

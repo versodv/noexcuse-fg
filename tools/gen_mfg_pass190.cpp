@@ -197,7 +197,7 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
     return max(rel.r, max(rel.g, rel.b));
 }
 )HLSL";
-    s += "\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
+    s += "\n[WaveSize(32)]\n[numthreads(8, 8, 1)]\nvoid " + std::string(entryName) + "(uint3 tid : SV_DispatchThreadID) {\n";
     s += R"HLSL(
     uint imgW, imgH;
     r_input_rgb0.GetDimensions(imgW, imgH);
@@ -365,89 +365,103 @@ float computeHudAlpha(float3 curRgb, float3 hudUi) {
         float  sumW     = 0.0f;
 
         [branch]
-        if (w03.x + w03.y > 1e-4f) {
-            int2 sc0 = clamp(int2(bestUvM * splat0Dim - 0.5f * (splat0Dim * invImgDim)), int2(0, 0), int2(splat0Dim) - 1);
-            int2 sc1 = clamp(int2(bestUvM * splat1Dim - 0.5f * (splat1Dim * invImgDim)), int2(0, 0), int2(splat1Dim) - 1);
-            uint2 rawS0 = r_input_packed_splatted0to05.Load(int3(sc0, 0));
-            uint2 rawS1 = r_input_packed_splatted1to05.Load(int3(sc1, 0));
-            bool ok0 = (rawS0.x != 2080340991u && rawS0.y >= 1u);
-            bool ok1 = (rawS1.x != 2080340991u && rawS1.y >= 1u);
-            bool bothSplat = ok0 && ok1;
+        if (WaveActiveAnyTrue(w03.x + w03.y > 0.004f)) {
+            if (w03.x + w03.y > 0.004f) {
+                int2 sc0 = clamp(int2(bestUvM * splat0Dim - 0.5f * (splat0Dim * invImgDim)), int2(0, 0), int2(splat0Dim) - 1);
+                int2 sc1 = clamp(int2(bestUvM * splat1Dim - 0.5f * (splat1Dim * invImgDim)), int2(0, 0), int2(splat1Dim) - 1);
+                uint2 rawS0 = r_input_packed_splatted0to05.Load(int3(sc0, 0));
+                uint2 rawS1 = r_input_packed_splatted1to05.Load(int3(sc1, 0));
+                bool ok0 = (rawS0.x != 2080340991u && rawS0.y >= 1u);
+                bool ok1 = (rawS1.x != 2080340991u && rawS1.y >= 1u);
+                bool bothSplat = ok0 && ok1;
 
-            float v1Valid, v0Valid;
-            [branch]
-            if (smoothWave && WaveActiveAllTrue(bothSplat)) {
-                v1Valid = 1.0f;
-                v0Valid = 1.0f;
-            } else {
-                v1Valid = (w03.x > 1e-4f) ? sampleSplatValidity(r_input_packed_splatted1to05, bestUvM, splat1Dim) : 0.0f;
-                v0Valid = (w03.y > 1e-4f) ? sampleSplatValidity(r_input_packed_splatted0to05, bestUvM, splat0Dim) : 0.0f;
+                float v1Valid, v0Valid;
+                [branch]
+                if (smoothWave && WaveActiveAllTrue(bothSplat)) {
+                    v1Valid = 1.0f;
+                    v0Valid = 1.0f;
+                } else if (smoothWave && WaveActiveAllTrue(!ok0 && !ok1)) {
+                    v1Valid = 0.0f;
+                    v0Valid = 0.0f;
+                } else {
+                    v1Valid = (w03.x > 0.002f) ? sampleSplatValidity(r_input_packed_splatted1to05, bestUvM, splat1Dim) : 0.0f;
+                    v0Valid = (w03.y > 0.002f) ? sampleSplatValidity(r_input_packed_splatted0to05, bestUvM, splat0Dim) : 0.0f;
+                }
+
+                float2 splat0 = unpackHalf2Safe(rawS0.x);
+                float2 splat1 = unpackHalf2Safe(rawS1.x);
+
+                float2 uvSplat0, uvSplat1;
+                if (abs(DELTA_T) < 1e-5f) {
+                    uvSplat1 = clamp(uv - splat1, generationRectMinUV, generationRectMaxUV);
+                    uvSplat0 = clamp(uv - splat0, generationRectMinUV, generationRectMaxUV);
+                } else if (bothSplat) {
+                    float2 vSplat = splat0 - splat1;
+                    uvSplat0 = clamp(uv - TARGET_T * vSplat,          generationRectMinUV, generationRectMaxUV);
+                    uvSplat1 = clamp(uv + (1.0f - TARGET_T) * vSplat, generationRectMinUV, generationRectMaxUV);
+                } else {
+                    uvSplat0 = clamp(uv - SCALE_0 * splat0, generationRectMinUV, generationRectMaxUV);
+                    uvSplat1 = clamp(uv - SCALE_1 * splat1, generationRectMinUV, generationRectMaxUV);
+                }
+
+                float b0 = lerp(SCALE_1, SCALE_0, v1Valid);
+                float b1 = lerp(SCALE_0, SCALE_1, v0Valid);
+                float mw0 = w03.x * b0;
+                float mw1 = w03.y * b1;
+                float ws0 = (mw0 * (1.0f - v1Valid) + mw1 * v0Valid) * k0;
+                float ws1 = (mw0 * v1Valid + mw1 * (1.0f - v0Valid)) * k1;
+
+                if (ws0 > 0.002f) accumRgb += ws0 * r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
+                if (ws1 > 0.002f) accumRgb += ws1 * r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
+                sumW += ws0 + ws1;
             }
-
-            float2 splat0 = unpackHalf2Safe(rawS0.x);
-            float2 splat1 = unpackHalf2Safe(rawS1.x);
-
-            float2 uvSplat0, uvSplat1;
-            if (abs(DELTA_T) < 1e-5f) {
-                uvSplat1 = clamp(uv - splat1, generationRectMinUV, generationRectMaxUV);
-                uvSplat0 = clamp(uv - splat0, generationRectMinUV, generationRectMaxUV);
-            } else if (bothSplat) {
-                float2 vSplat = splat0 - splat1;
-                uvSplat0 = clamp(uv - TARGET_T * vSplat,          generationRectMinUV, generationRectMaxUV);
-                uvSplat1 = clamp(uv + (1.0f - TARGET_T) * vSplat, generationRectMinUV, generationRectMaxUV);
-            } else {
-                uvSplat0 = clamp(uv - SCALE_0 * splat0, generationRectMinUV, generationRectMaxUV);
-                uvSplat1 = clamp(uv - SCALE_1 * splat1, generationRectMinUV, generationRectMaxUV);
-            }
-
-            float b0 = lerp(SCALE_1, SCALE_0, v1Valid);
-            float b1 = lerp(SCALE_0, SCALE_1, v0Valid);
-            float mw0 = w03.x * b0;
-            float mw1 = w03.y * b1;
-            float ws0 = (mw0 * (1.0f - v1Valid) + mw1 * v0Valid) * k0;
-            float ws1 = (mw0 * v1Valid + mw1 * (1.0f - v0Valid)) * k1;
-
-            if (ws0 > 1e-4f) accumRgb += ws0 * r_input_rgb0.SampleLevel(g_sampler_linear, uvSplat0, 0.0f).rgb;
-            if (ws1 > 1e-4f) accumRgb += ws1 * r_input_rgb1.SampleLevel(g_sampler_linear, uvSplat1, 0.0f).rgb;
-            sumW += ws0 + ws1;
         }
 
         if (abs(DELTA_T) < 1e-5f) {
-            if (w03.z > 1e-4f) {
-                float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, bestUvM, flowScale, flowMinU, flowMaxU);
-                float mw2 = w03.z * SCALE_1;
-                accumRgb += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv + flow0, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                sumW += mw2;
-            }
-            if (w03.w > 1e-4f) {
-                float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM, flowScale, flowMinU, flowMaxU);
-                float mw3 = w03.w * SCALE_0;
-                accumRgb += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + flow1, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
-                sumW += mw3;
-            }
-        } else if (w03.z + w03.w > 1e-4f) {
-            float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, bestUvM, flowScale, flowMinU, flowMaxU);
-            float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM, flowScale, flowMinU, flowMaxU);
-            float2 vFlow = flow1 - flow0;
-            if (w03.z > 1e-4f) {
-                float mw2 = w03.z * SCALE_1 * k0;
-                if (mw2 > 1e-4f) {
-                    accumRgb += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            [branch]
+            if (WaveActiveAnyTrue(w03.z > 0.004f)) {
+                if (w03.z > 0.004f) {
+                    float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, bestUvM, flowScale, flowMinU, flowMaxU);
+                    float mw2 = w03.z * SCALE_1;
+                    accumRgb += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv + flow0, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
                     sumW += mw2;
                 }
             }
-            if (w03.w > 1e-4f) {
-                float mw3 = w03.w * SCALE_0 * k1;
-                if (mw3 > 1e-4f) {
-                    accumRgb += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+            [branch]
+            if (WaveActiveAnyTrue(w03.w > 0.004f)) {
+                if (w03.w > 0.004f) {
+                    float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM, flowScale, flowMinU, flowMaxU);
+                    float mw3 = w03.w * SCALE_0;
+                    accumRgb += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + flow1, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
                     sumW += mw3;
+                }
+            }
+        } else if (WaveActiveAnyTrue(w03.z + w03.w > 0.004f)) {
+            if (w03.z + w03.w > 0.004f) {
+                float2 flow0 = sampleFlowScaled(rw_output_flow_0to05, bestUvM, flowScale, flowMinU, flowMaxU);
+                float2 flow1 = sampleFlowScaled(rw_output_flow_1to05, bestUvM, flowScale, flowMinU, flowMaxU);
+                float2 vFlow = flow1 - flow0;
+                if (w03.z > 0.004f) {
+                    float mw2 = w03.z * SCALE_1 * k0;
+                    if (mw2 > 0.004f) {
+                        accumRgb += mw2 * r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - TARGET_T * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        sumW += mw2;
+                    }
+                }
+                if (w03.w > 0.004f) {
+                    float mw3 = w03.w * SCALE_0 * k1;
+                    if (mw3 > 0.004f) {
+                        accumRgb += mw3 * r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + (1.0f - TARGET_T) * vFlow, generationRectMinUV, generationRectMaxUV), 0.0f).rgb;
+                        sumW += mw3;
+                    }
                 }
             }
         }
 
-        if (w4 > 1e-4f) {
+        [branch]
+        if (WaveActiveAnyTrue(w4 > 0.004f)) {
             float w4Eff = w4 * min(k0, k1);
-            if (w4Eff > 1e-4f) {
+            if (w4Eff > 0.004f) {
                 float3 raw0 = r_input_rgb0.Load(int3(tid.xy, 0)).rgb;
                 float3 raw1 = r_input_rgb1.Load(int3(tid.xy, 0)).rgb;
                 accumRgb += w4Eff * lerp(raw0, raw1, TARGET_T);
@@ -1263,6 +1277,7 @@ uint packH2(float a, float b) {
     return (f32tof16(a) & 0xFFFFu) | (f32tof16(b) << 16u);
 }
 
+[WaveSize(32)]
 [numthreads(8, 8, 1)]
 void mlfi_4k_pass152(uint3 tid : SV_DispatchThreadID) {
     if (tid.x > 959u || tid.y > 539u) return;
@@ -1291,8 +1306,12 @@ void mlfi_4k_pass152(uint3 tid : SV_DispatchThreadID) {
         float2 s2DimF = max(float2(s2Dim), float2(1.0f, 1.0f));
         int2 sc0 = clamp(int2(uv * splat0Dim - 0.5f * (splat0Dim / s2DimF)), int2(0, 0), int2(splat0Dim) - 1);
         int2 sc1 = clamp(int2(uv * splat1Dim - 0.5f * (splat1Dim / s2DimF)), int2(0, 0), int2(splat1Dim) - 1);
-        float2 splat0 = unpackHalf2Safe(r_input_packed_splatted0to05.Load(int3(sc0, 0)).x);
-        float2 splat1 = unpackHalf2Safe(r_input_packed_splatted1to05.Load(int3(sc1, 0)).x);
+        uint2 rawS0 = r_input_packed_splatted0to05.Load(int3(sc0, 0));
+        uint2 rawS1 = r_input_packed_splatted1to05.Load(int3(sc1, 0));
+        float2 splat0 = unpackHalf2Safe(rawS0.x);
+        float2 splat1 = unpackHalf2Safe(rawS1.x);
+        bool ok0 = (rawS0.x != 2080340991u && rawS0.y >= 1u);
+        bool ok1 = (rawS1.x != 2080340991u && rawS1.y >= 1u);
 
         uint fTexW, fTexH;
         rw_output_flow_0to05.GetDimensions(fTexW, fTexH);
@@ -1312,8 +1331,18 @@ void mlfi_4k_pass152(uint3 tid : SV_DispatchThreadID) {
         float3 cFlow0  = sampleRgb(r_input_rgb0, clamp(uv + flow0,  generationRectMinUV, generationRectMaxUV));
         float3 cFlow1  = sampleRgb(r_input_rgb1, clamp(uv + flow1,  generationRectMinUV, generationRectMaxUV));
 
-        float v0Valid = sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim);
-        float v1Valid = sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim);
+        float v0Valid, v1Valid;
+        [branch]
+        if (WaveActiveAllTrue(ok0 && ok1)) {
+            v0Valid = 1.0f;
+            v1Valid = 1.0f;
+        } else if (WaveActiveAllTrue(!ok0 && !ok1)) {
+            v0Valid = 0.0f;
+            v1Valid = 0.0f;
+        } else {
+            v0Valid = sampleSplatValidity(r_input_packed_splatted0to05, uv, splat0Dim);
+            v1Valid = sampleSplatValidity(r_input_packed_splatted1to05, uv, splat1Dim);
+        }
 
         const float3 kLuma = float3(0.299f, 0.587f, 0.114f);
         float lRaw0   = dot(kLuma, cRaw0);
@@ -1338,12 +1367,9 @@ void mlfi_4k_pass152(uint3 tid : SV_DispatchThreadID) {
     }
 
     uint addr = (tid.y + 1u) * 46176u + (tid.x + 1u) * 48u;
-    ScratchBuffer.Store2(addr +  0u, uint2(packH2(f[ 0], f[ 1]), packH2(f[ 2], f[ 3])));
-    ScratchBuffer.Store2(addr +  8u, uint2(packH2(f[ 4], f[ 5]), packH2(f[ 6], f[ 7])));
-    ScratchBuffer.Store2(addr + 16u, uint2(packH2(f[ 8], f[ 9]), packH2(f[10], f[11])));
-    ScratchBuffer.Store2(addr + 24u, uint2(packH2(f[12], f[13]), packH2(f[14], f[15])));
-    ScratchBuffer.Store2(addr + 32u, uint2(packH2(f[16], f[17]), packH2(f[18], f[19])));
-    ScratchBuffer.Store2(addr + 40u, uint2(packH2(f[20], f[21]), packH2(f[22], f[23])));
+    ScratchBuffer.Store4(addr +  0u, uint4(packH2(f[ 0], f[ 1]), packH2(f[ 2], f[ 3]), packH2(f[ 4], f[ 5]), packH2(f[ 6], f[ 7])));
+    ScratchBuffer.Store4(addr + 16u, uint4(packH2(f[ 8], f[ 9]), packH2(f[10], f[11]), packH2(f[12], f[13]), packH2(f[14], f[15])));
+    ScratchBuffer.Store4(addr + 32u, uint4(packH2(f[16], f[17]), packH2(f[18], f[19]), packH2(f[20], f[21]), packH2(f[22], f[23])));
 }
 )HLSL";
 }

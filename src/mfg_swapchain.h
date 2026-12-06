@@ -1115,6 +1115,7 @@ static void initEngine(
     cfg.dfgTargetFps = std::clamp(cfg.dfgTargetFps, 40, 600);
     cfg.rdna2Int8    = std::clamp(cfg.rdna2Int8, 0, 3);
     if (cfg.neuralScale != 50 && cfg.neuralScale != 75) cfg.neuralScale = 0;
+    cfg.overlayTheme = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
     {
         std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
         g_mfg.uiCfg = cfg;
@@ -1268,12 +1269,17 @@ static void flushPendingIniSave(bool force = false) {
     WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", g_mfg.iniPath.c_str());
     snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
     WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, g_mfg.iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "OverlayTheme", overlayThemeIniName(cfg.overlayTheme), g_mfg.iniPath.c_str());
     const int archGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
     if (archGen == 2 || archGen == 28 || archGen == 29 || archGen == 30) {
         int clampedI8 = std::clamp(cfg.rdna2Int8, 0, 3);
         snprintf(buf, sizeof(buf), "%d", clampedI8);
         WritePrivateProfileStringA("Settings", "RDNA2Int8", buf, g_mfg.iniPath.c_str());
         int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
+        snprintf(buf, sizeof(buf), "%d", saveSc);
+        WritePrivateProfileStringA("Settings", "NeuralScale", buf, g_mfg.iniPath.c_str());
+    } else if (archGen == 3) {
+        int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
         snprintf(buf, sizeof(buf), "%d", saveSc);
         WritePrivateProfileStringA("Settings", "NeuralScale", buf, g_mfg.iniPath.c_str());
     }
@@ -1296,6 +1302,10 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         g_mfg.desiredRdna2Profile.store(clampedI8, std::memory_order_release);
         g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
         g_mfg.hotSwapPending.store(true, std::memory_order_release);
+    } else if (archGen == 3) {
+        int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
+        g_mfg.desiredNeuralScale.store(saveSc, std::memory_order_release);
+        g_mfg.hotSwapPending.store(true, std::memory_order_release);
     }
     if (!g_mfg.iniPath.empty()) {
         std::lock_guard<std::mutex> ilk(g_mfg.iniSaveMtx);
@@ -1311,8 +1321,8 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
         char modeStr[16];
         if (cfg.selectedMode == MODE_DFG) snprintf(modeStr, sizeof(modeStr), "DFG");
         else snprintf(modeStr, sizeof(modeStr), "%dX", cfg.selectedMode);
-        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d\n",
-            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale);
+        g_mfg.log("[RDNA-MLFG] MFG: Settings saved -> Mode=%s (active=%dx) VrrMode=%s(%d) ManualHz=%d DfgAuto=%d DfgTarget=%d RDNA2Int8=%d NeuralScale=%d Theme=%s\n",
+            modeStr, activeMult, vrrStr, cfg.vrrMode, cfg.vrrManualHz, cfg.dfgAuto ? 1 : 0, cfg.dfgTargetFps, cfg.rdna2Int8, cfg.neuralScale, overlayThemeIniName(cfg.overlayTheme));
     }
 }
 
@@ -3341,11 +3351,15 @@ static bool ensureClVtableHookedLocked(ID3D12GraphicsCommandList* cl) {
         curRootTbl == &hook_MfgSetRootTbl && curCbv == &hook_MfgSetCBV) {
         return true;
     }
-    if (!curDisp || !curPso || !curHeaps || !curRootSig || !curRootTbl || !curCbv ||
-        curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO ||
+    if (!curDisp || !curPso || !curHeaps || !curRootSig || !curRootTbl || !curCbv) {
+        return false;
+    }
+    // If an external overlay/profiler (RTSS, Steam, Discord, PIX) wrapped one or more slots AFTER our hook,
+    // our hook chain is STILL live underneath -> return true so MFG/Scale stay active without recursion!
+    if (curDisp == &hook_MfgDispatch || curPso == &hook_MfgSetPSO ||
         curHeaps == &hook_MfgSetHeaps || curRootSig == &hook_MfgSetRootSig ||
         curRootTbl == &hook_MfgSetRootTbl || curCbv == &hook_MfgSetCBV) {
-        return false;
+        return true;
     }
 
     // 2. Deduplicate by actual implementation function tuple:
@@ -3507,15 +3521,20 @@ static HRESULT handleProxyPresent(
     if (s_testHotSwap) {
         static int s_hsFrame = 0;
         s_hsFrame++;
-        // Automated 7-step live zero-restart hot-swap verification sequence (only when MLFG_TEST_HOTSWAP is set)
+        // Automated live zero-restart hot-swap verification sequence (only when MLFG_TEST_HOTSWAP is set)
         struct Step { int frame; int prof; int sc; };
-        static const Step kSteps[] = {
+        static const Step kStepsR2[] = {
             { 8, 1, 0}, {16, 2, 0}, {24, 3, 75}, {32, 3, 50}, {40, 3, 75}, {48, 0, 0}, {56, 3, 50}
         };
-        for (const auto& st : kSteps) {
-            if (s_hsFrame == st.frame) {
-                cfg.rdna2Int8 = st.prof;
-                cfg.neuralScale = st.sc;
+        static const Step kStepsR3[] = {
+            { 6, 0, 75}, {12, 0, 50}, {18, 0, 100}, {22, 0, 75}
+        };
+        const Step* steps = (curArchGen == 3) ? kStepsR3 : kStepsR2;
+        const size_t nSteps = (curArchGen == 3) ? (sizeof(kStepsR3) / sizeof(kStepsR3[0])) : (sizeof(kStepsR2) / sizeof(kStepsR2[0]));
+        for (size_t si = 0; si < nSteps; ++si) {
+            if (s_hsFrame == steps[si].frame) {
+                if (curArchGen != 3) cfg.rdna2Int8 = steps[si].prof;
+                cfg.neuralScale = steps[si].sc;
                 uiChanged = true;
                 break;
             }
@@ -3568,6 +3587,7 @@ static HRESULT handleProxyPresent(
     if (toggleBench) {
         bool nowRec = g_mfg.tele.toggleManualBenchmark();
         g_mfg.overlay.m_benchRecVisual = nowRec;
+        g_mfg.overlay.notifyBenchState(nowRec);
     }
 
     const bool fgOn = g_mfg.fgConfiguredEnabled.load(std::memory_order_acquire) &&
@@ -4779,10 +4799,39 @@ static bool tryHandleSwapChainCreate(
     return false;
 }
 
-// Apply pending zero-restart RDNA 2 profile / neural scale hot-swap right before origDispatch on `cl`!
+// Apply pending zero-restart RDNA 2 profile OR RDNA 3 neural scale hot-swap right before origDispatch on `cl`!
 static void applyPendingHotSwapLocked(EngineState::ContextPsos& cp, ID3D12GraphicsCommandList* cl) {
     auto& hs = cp.hotSwap;
-    if (!hs.enabled || !hs.weightsReady || !cp.fgDevice || !cl) return;
+    // Fast 0.0ms scale-only live hot-swap path for RDNA 3 (no PSO recompile or weight staging needed!)
+    if (!hs.enabled) {
+        if (!cp.scale.ready) {
+            g_mfg.hotSwapPending.store(false, std::memory_order_release);
+            return;
+        }
+        const int wantScaleCfg = g_mfg.desiredNeuralScale.load(std::memory_order_acquire);
+        int wantScalePct = 100;
+        if (wantScaleCfg == 50 && cp.scale.slot50.valid)      wantScalePct = 50;
+        else if (wantScaleCfg == 75 && cp.scale.slot75.valid) wantScalePct = 75;
+        if (wantScalePct == cp.scale.scalePct) {
+            g_mfg.hotSwapPending.store(false, std::memory_order_release);
+            return;
+        }
+        cp.scale.scalePct = wantScalePct;
+        cp.scale.active   = (wantScalePct == 75 || wantScalePct == 50);
+        g_mfg.activeNeuralScalePct.store(wantScalePct, std::memory_order_release);
+        g_mfg.hasAnyNeuralScaleCtx.store(cp.scale.active, std::memory_order_release);
+        g_mfg.hotSwapPending.store(false, std::memory_order_release);
+        char label[64] = {};
+        if (wantScalePct == 75)      snprintf(label, sizeof(label), "RDNA3 BALANCED [FP16-SCALE75]");
+        else if (wantScalePct == 50) snprintf(label, sizeof(label), "RDNA3 FAST [FP16-SCALE50]");
+        else                         snprintf(label, sizeof(label), "RDNA3 NATIVE [FP16]");
+        setTeleBackendPath(label);
+        if (g_mfg.log) {
+            g_mfg.log("[RDNA-MLFG] LIVE HOT-SWAP -> %s (scale=%d%%, instant 0.0ms)\n", label, wantScalePct);
+        }
+        return;
+    }
+    if (!hs.weightsReady || !cp.fgDevice || !cl) return;
 
     const int wantProfile  = std::clamp(g_mfg.desiredRdna2Profile.load(std::memory_order_acquire), 0, 3);
     const int wantScaleCfg = g_mfg.desiredNeuralScale.load(std::memory_order_acquire);

@@ -30,38 +30,32 @@ WM ZeroAcc() {
 }
 
 WM LoadWeightA(uint byteOff) {
-    uint h = AmdExtOp(0x50000029u, byteOff, 32u);
-    uint r = InitializerBuffer.Load(h);
-    AmdExtOp(0x51000429u, r, 0u);
+    uint o = byteOff + ((WaveGetLaneIndex() & 15u) << 5u);
+    uint4 a = InitializerBuffer.Load4(o);
+    uint4 b = InitializerBuffer.Load4(o + 16u);
     WM m;
-    m.r0 = AmdExtOp(0x52000029u,0u,0u); m.r1 = AmdExtOp(0x52000129u,0u,0u);
-    m.r2 = AmdExtOp(0x52000229u,0u,0u); m.r3 = AmdExtOp(0x52000329u,0u,0u);
-    m.r4 = AmdExtOp(0x52001029u,0u,0u); m.r5 = AmdExtOp(0x52001129u,0u,0u);
-    m.r6 = AmdExtOp(0x52001229u,0u,0u); m.r7 = AmdExtOp(0x52001329u,0u,0u);
+    m.r0 = a.x; m.r1 = a.y; m.r2 = a.z; m.r3 = a.w;
+    m.r4 = b.x; m.r5 = b.y; m.r6 = b.z; m.r7 = b.w;
     return m;
 }
 
 WM LoadScratchB(uint byteOff) {
-    uint h = AmdExtOp(0x50000029u, byteOff, 32u);
-    uint r = ScratchBuffer.Load(h);
-    AmdExtOp(0x51009429u, r, 0u);
+    uint o = byteOff + ((WaveGetLaneIndex() & 15u) << 5u);
+    uint4 a = ScratchBuffer.Load4(o);
+    uint4 b = ScratchBuffer.Load4(o + 16u);
     WM m;
-    m.r0 = AmdExtOp(0x52000029u,0u,0u); m.r1 = AmdExtOp(0x52000129u,0u,0u);
-    m.r2 = AmdExtOp(0x52000229u,0u,0u); m.r3 = AmdExtOp(0x52000329u,0u,0u);
-    m.r4 = AmdExtOp(0x52001029u,0u,0u); m.r5 = AmdExtOp(0x52001129u,0u,0u);
-    m.r6 = AmdExtOp(0x52001229u,0u,0u); m.r7 = AmdExtOp(0x52001329u,0u,0u);
+    m.r0 = a.x; m.r1 = a.y; m.r2 = a.z; m.r3 = a.w;
+    m.r4 = b.x; m.r5 = b.y; m.r6 = b.z; m.r7 = b.w;
     return m;
 }
 
 WM LoadScratchB_s(uint byteOff, uint strideBytes) {
-    uint h = AmdExtOp(0x50000029u, byteOff, strideBytes);
-    uint r = ScratchBuffer.Load(h);
-    AmdExtOp(0x51009429u, r, 0u);
+    uint o = byteOff + (WaveGetLaneIndex() & 15u) * strideBytes;
+    uint4 a = ScratchBuffer.Load4(o);
+    uint4 b = ScratchBuffer.Load4(o + 16u);
     WM m;
-    m.r0 = AmdExtOp(0x52000029u,0u,0u); m.r1 = AmdExtOp(0x52000129u,0u,0u);
-    m.r2 = AmdExtOp(0x52000229u,0u,0u); m.r3 = AmdExtOp(0x52000329u,0u,0u);
-    m.r4 = AmdExtOp(0x52001029u,0u,0u); m.r5 = AmdExtOp(0x52001129u,0u,0u);
-    m.r6 = AmdExtOp(0x52001229u,0u,0u); m.r7 = AmdExtOp(0x52001329u,0u,0u);
+    m.r0 = a.x; m.r1 = a.y; m.r2 = a.z; m.r3 = a.w;
+    m.r4 = b.x; m.r5 = b.y; m.r6 = b.z; m.r7 = b.w;
     return m;
 }
 
@@ -949,6 +943,66 @@ static std::string gen145() {
     return os.str();
 }
 
+struct ResBlock192 { int passId, cbIdx; uint32_t W0, Bias0, inBase, outBase; };
+static const std::vector<ResBlock192> kRes192 = {
+    {26, 14,  430592u, 1094144u, 5032080u, 5293200u},
+    {29, 15, 1094912u, 1758464u, 5293200u, 5032080u},
+    {32, 16, 1759232u, 2422784u, 5032080u, 5293200u},
+    {35, 17, 2423552u, 3087104u, 5293200u, 5032080u},
+    {38, 18, 3087872u, 3751424u, 5032080u, 5293200u},
+    {41, 19, 3752192u, 4415744u, 5293200u, 5032080u},
+    {44, 20, 4416512u, 5080064u, 5032080u, 5293200u},
+    {47, 21, 5080832u, 5744384u, 5293200u, 5032080u},
+};
+
+static std::string genRes192(const ResBlock192& p) {
+    std::ostringstream os;
+    os << "// Zero-alloca Split-K=6 RDNA 3 FP16 HW-WMMA 192->192 3x3 ResBlock for mlfi_4k_pass" << p.passId << "\n";
+    os << kHwHeader << "\ngroupshared uint g_splitK[1280];\n\n[WaveSize(32)]\n[numthreads(32, 1, 6)]\n";
+    os << "void mlfi_4k_pass" << p.passId << "(uint3 _gid : SV_GroupID, uint3 _tid : SV_DispatchThreadID, uint3 _gtid : SV_GroupThreadID) {\n";
+    os << "    uint gx = _gid.x, gy = _gid.y, gz = _gid.z, gtid = _gtid.x & 31u, kz = WaveReadLaneFirst(_gtid.z);\n";
+    os << "    WM c = ZeroAcc();\n";
+    os << "    uint row0 = 1088u * gy + (gx << 9u) + " << p.inBase << "u;\n";
+    os << "    uint wBase = " << p.W0 << "u + gz * 55296u;\n";
+    os << "    uint icStart = kz << 1u;\n";
+    os << "    [unroll] for (uint k = 0u; k < 2u; ++k) {\n";
+    os << "        uint ic = icStart + k;\n";
+    os << "        uint sIc = row0 + ic * 21760u;\n";
+    os << "        uint wIc = wBase + ic * 4608u;\n";
+    os << "        [unroll] for (uint dy = 0u; dy < 3u; ++dy) {\n";
+    os << "            uint sRow = sIc + dy * 1088u;\n";
+    os << "            uint wRow = wIc + dy * 1536u;\n";
+    os << "            [unroll] for (uint dx = 0u; dx < 3u; ++dx) {\n";
+    os << "                c = WmmaAcc(LoadWeightA(wRow + dx * 512u), LoadScratchB(sRow + dx * 32u), c);\n";
+    os << "            }\n";
+    os << "        }\n";
+    os << "    }\n";
+    os << "    if (kz > 0u) {\n";
+    os << "        uint base = (kz - 1u) * 256u + gtid;\n";
+    os << "        g_splitK[base +   0u] = c.r0; g_splitK[base +  32u] = c.r1; g_splitK[base +  64u] = c.r2; g_splitK[base +  96u] = c.r3;\n";
+    os << "        g_splitK[base + 128u] = c.r4; g_splitK[base + 160u] = c.r5; g_splitK[base + 192u] = c.r6; g_splitK[base + 224u] = c.r7;\n";
+    os << "    }\n";
+    os << "    GroupMemoryBarrierWithGroupSync();\n";
+    os << "    if (kz == 0u) {\n";
+    os << "        [unroll] for (uint s = 0u; s < 5u; ++s) {\n";
+    os << "            uint base = s * 256u + gtid;\n";
+    os << "            WM p0;\n";
+    os << "            p0.r0 = g_splitK[base +   0u]; p0.r1 = g_splitK[base +  32u]; p0.r2 = g_splitK[base +  64u]; p0.r3 = g_splitK[base +  96u];\n";
+    os << "            p0.r4 = g_splitK[base + 128u]; p0.r5 = g_splitK[base + 160u]; p0.r6 = g_splitK[base + 192u]; p0.r7 = g_splitK[base + 224u];\n";
+    os << "            c = AddAcc(c, p0);\n";
+    os << "        }\n";
+    os << "        WM bias = LoadBiasAcc(" << p.Bias0 << "u + (gz << 6u));\n";
+    os << "        uint centerRel = 21760u * gz + 1088u * (gy + 1u) + ((gx << 9u) | 32u);\n";
+    os << "        c = LeakyRelu02Acc(AddAcc(AddAcc(c, bias), BToAcc(LoadScratchB(centerRel + " << p.inBase << "u))));\n";
+    os << "        uint4 tsz = tensorSizes[" << p.cbIdx << "u];\n";
+    os << "        uint px = (gx << 4u) | (gtid & 15u);\n";
+    os << "        bool oob = (px >= tsz.x) || (gy >= tsz.y);\n";
+    os << "        StoreScratchB(centerRel + " << p.outBase << "u, AccToB(MaskZeroAcc(c, oob)));\n";
+    os << "    }\n";
+    os << "}\n";
+    return os.str();
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <out_r3opt_dir>\n", argv[0]);
@@ -976,6 +1030,7 @@ int main(int argc, char** argv) {
     for (const auto& p : kStride2)     writeS(p.passId, genStride2(p));
     for (const auto& p : kRes96)       writeS(p.passId, genRes96(p));
     for (const auto& p : kRes128)      writeS(p.passId, genRes128(p));
-    std::printf("Generated 46 zero-alloca Multi-Wave/Split-K RDNA 3 HW-WMMA + 5ch pass188 shaders!\n");
+    for (const auto& p : kRes192)      writeS(p.passId, genRes192(p));
+    std::printf("Generated 54 zero-alloca Multi-Wave/Split-K RDNA 3 HW-WMMA + 5ch pass188 shaders!\n");
     return 0;
 }

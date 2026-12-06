@@ -17,6 +17,7 @@
 #include <algorithm>
 
 #include "mfg_overlay_shader.h"
+#include "mfg_overlay_ui.h"
 
 namespace mfg {
 
@@ -378,7 +379,7 @@ private:
 };
 
 static constexpr UINT OVERLAY_MAX_W = 512;
-static constexpr UINT OVERLAY_MAX_H = 308;
+static constexpr UINT OVERLAY_MAX_H = 368;
 static constexpr UINT OVERLAY_POS_X = 24;
 static constexpr UINT OVERLAY_POS_Y = 24;
 
@@ -391,13 +392,14 @@ static constexpr int VRR_AUTO   = 1;
 static constexpr int VRR_OFF    = 2;
 
 struct OverlaySettings {
-    int  selectedMode = 2;        // 0=DFG, 2=2X, 3=3X, 4=4X, 5=5X, 6=6X
-    int  vrrMode      = VRR_AUTO; // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
-    int  vrrManualHz  = 144;      // manual monitor Hz (30..600)
-    bool dfgAuto      = true;     // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
-    int  dfgTargetFps = 180;      // manual DFG target output FPS (40..600)
-    int  rdna2Int8    = 3;        // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
-    int  neuralScale  = 0;        // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
+    int  selectedMode = 2;             // 0=DFG, 2=2X, 3=3X, 4=4X, 5=5X, 6=6X
+    int  vrrMode      = VRR_AUTO;      // 0=MANUAL, 1=AUTO, 2=OFF (uncapped)
+    int  vrrManualHz  = 144;           // manual monitor Hz (30..600)
+    bool dfgAuto      = true;          // true = fill VRR cap with 0.00ms jitter, false = manual target FPS
+    int  dfgTargetFps = 180;           // manual DFG target output FPS (40..600)
+    int  rdna2Int8    = 3;             // RDNA 2 profile: 0=NATIVE (FP16), 1=QUALITY (INT8 DYN), 2=BALANCED (INT8 HYB), 3=FAST (SCALED INT8, default)
+    int  neuralScale  = 0;             // FAST neural scale: 0=Auto (75% <=1440p, 50% 4K), 75=75%, 50=50%
+    int  overlayTheme = THEME_FLUENT;  // 0=CLASSIC (saved), 1=FLUENT, 2=TACTICAL, 3=MINIMAL, 4=COMPACT
 };
 
 struct OverlayCB {
@@ -407,13 +409,13 @@ struct OverlayCB {
     uint32_t compactMode;
     uint32_t transferMode;
     uint32_t numRows;
-    uint32_t selectedRow;      // RDNA3/4: 0=MODE,1=VRR,2=DFG,3=COLLECT_LOG | RDNA2: 0=MODE,1=VRR,2=DFG,3=RDNA2_RES,4=COLLECT_LOG
+    uint32_t selectedRow;      // RDNA4: 0=MFG,1=VRR,2=DFG,3=THEME,4=LOG | RDNA3/2: 0=MFG,1=VRR,2=DFG,3=MODE,4=THEME,5=LOG
     uint32_t activeMult;       // 2..6
     uint32_t telemetryEnabled; // 1=enabled, 0=disabled
     uint32_t headerPillX0;     // right-aligned header badge left X (0=disabled)
-    uint32_t headerPillFlags;  // bit2=isRdna2, bits5..6=activeRdna2Opt(0=100%,1=75%,2=50%,3=INI/none)
+    uint32_t headerPillFlags;  // bit2=canLiveScale, bits5..6=liveScaleOpt, bits8..11=themeId(0..5)
     uint32_t headerPillX1;     // right-aligned header badge right X
-    uint32_t textPacked[240];  // 60 x uint4 = 960 bytes (12 rows x 80 chars, total CB = 1008 B <= 1024 B)
+    uint32_t textPacked[260];  // 65 x uint4 = 1040 bytes (13 rows x 80 chars, total CB = 1088 B <= 1280 B)
 };
 
 static inline uint8_t parseHotkeyName(const char* raw, uint8_t defaultVk, char* outLabel, size_t labelSz, bool allowDisable = false) {
@@ -530,7 +532,7 @@ public:
     // Hotkey edge-trigger state
     bool m_prevHome = false, m_prevFpsKey = false, m_prevLeft = false, m_prevRight = false, m_prevUp = false, m_prevDown = false;
     bool m_prevEnter = false, m_prevBksp = false, m_prevLButton = false;
-    bool m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
+    bool m_prevF6 = false, m_prevF7 = false, m_prevF8 = false, m_prevF9 = false, m_prevF10 = false, m_prevF11 = false, m_prevF12 = false;
     bool m_prevDigit[10] = {};
     bool m_benchRecVisual = false;
 
@@ -558,8 +560,10 @@ public:
     }
     uint32_t m_lastSeenLogSeq = 0;
     uint64_t m_logFeedUntilTick = 0;
-    int      m_logFeedResult = 0; // 2=saved, 3=failed
+    int      m_logFeedResult = 0; // 1=saving, 2=saved, 3=failed
     char     m_logFeedFolder[32] = {};
+    uint64_t m_benchFeedUntilTick = 0;
+    int      m_benchFeedState = 0; // 1=started, 2=saved
     uint64_t m_archInfoUntilTick = 0;
     uint64_t m_restartToastUntilTick = 0;
     uint32_t m_lastHeaderPillX0 = 400u;
@@ -580,10 +584,26 @@ public:
         }
     }
 
+    void notifyBenchState(bool started) {
+        m_benchFeedState = started ? 1 : 2;
+        m_benchFeedUntilTick = GetTickCount64() + (started ? 2400ULL : 3500ULL);
+        m_toastUntilTick = std::max(m_toastUntilTick, m_benchFeedUntilTick);
+    }
+
     ~OverlayRenderer() { releaseGpu(); }
 
     void releaseGpu() {
         if (m_patchTex)  { m_patchTex->Release();  m_patchTex = nullptr; }
+        if (m_uiTex)     { m_uiTex->Release();     m_uiTex = nullptr; }
+        if (m_uiUpload)  {
+            if (m_uiMapped) {
+                D3D12_RANGE emptyRange = {0, 0};
+                m_uiUpload->Unmap(0, &emptyRange);
+                m_uiMapped = nullptr;
+            }
+            m_uiUpload->Release();
+            m_uiUpload = nullptr;
+        }
         if (m_cbUpload)  {
             if (m_cbMapped) {
                 D3D12_RANGE emptyRange = {0, 0};
@@ -600,6 +620,11 @@ public:
         m_patchFmt = DXGI_FORMAT_UNKNOWN;
         m_cbGpuVa = 0;
         m_cbSlotIdx = 0;
+        m_uiRingIdx = 0;
+        m_uiValid = false;
+        m_lastUiHash = 0;
+        m_lastUiCtrlHash = 0;
+        m_lastUiUploadTick = 0;
     }
 
     // Poll hotkeys once per base frame (only when this game process owns the foreground window).
@@ -630,6 +655,8 @@ public:
             OverlayInputBlocker::instance().ensureAttached(fg);
         }
         const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
+        const bool isRdna3 = (backendArchGen == 3);
+        const bool canLiveScale = isRdna2 || isRdna3;
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
         const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
@@ -687,9 +714,15 @@ public:
                 OverlayInputBlocker::instance().setBlocking(true);
             }
         }
+        if (telemetryEnabled && m_menuVk != VK_F6 && m_fpsCounterVk != VK_F6 && rising(VK_F6, m_prevF6)) {
+            if (outCollectLog) *outCollectLog = true;
+            m_logFeedResult = 1;
+            m_logFeedUntilTick = GetTickCount64() + 3500ULL;
+            m_toastUntilTick = std::max(m_toastUntilTick, m_logFeedUntilTick);
+        }
         if (m_menuVk != VK_F7 && m_fpsCounterVk != VK_F7 && rising(VK_F7, m_prevF7)) {
             if (outToggleBench) *outToggleBench = true;
-            m_toastUntilTick = GetTickCount64() + 2800ULL;
+            m_toastUntilTick = std::max(m_toastUntilTick, GetTickCount64() + 3500ULL);
         }
         const bool trigFpsKey = (m_fpsCounterVk != 0 && m_fpsCounterVk != m_menuVk) && rising(m_fpsCounterVk, m_prevFpsKey);
         const bool trigF8     = (m_menuVk != VK_F8 && m_fpsCounterVk != VK_F8) && rising(VK_F8, m_prevF8);
@@ -718,7 +751,8 @@ public:
         }
 
         if (m_menuOpen && !menuJustOpened) {
-            const int numRowsNav = isRdna2 ? 5 : 4;
+            const int themeRowIdx = canLiveScale ? 4 : 3;
+            const int numRowsNav  = canLiveScale ? 5 : 4;
             if (m_selectedRow >= numRowsNav) m_selectedRow = 0;
             if (rising(VK_UP, m_prevUp)) {
                 commitTyping(changed);
@@ -735,55 +769,127 @@ public:
             bool trigBksp   = rising(VK_BACK,    m_prevBksp);
             bool trigLClick = rising(VK_LBUTTON, m_prevLButton);
 
-            auto applyRdna2Opt = [&](int opt) {
+            auto applyLiveScaleOpt = [&](int opt) {
                 const uint64_t nowMs = GetTickCount64();
-                if (opt == 0) {
-                    cfg.rdna2Int8 = 2;    // 100% BALANCED (Hybrid INT8 at 100% neural res)
-                    cfg.neuralScale = 0;
-                } else if (opt == 1) {
-                    cfg.rdna2Int8 = 3;    // 75% FAST
-                    cfg.neuralScale = 75;
-                } else {
-                    cfg.rdna2Int8 = 3;    // 50% FAST
-                    cfg.neuralScale = 50;
+                if (isRdna2) {
+                    if (opt == 0) {
+                        cfg.rdna2Int8 = 2;    // 100% BALANCED (Hybrid INT8 at 100% neural res)
+                        cfg.neuralScale = 0;
+                    } else if (opt == 1) {
+                        cfg.rdna2Int8 = 3;    // 75% FAST
+                        cfg.neuralScale = 75;
+                    } else {
+                        cfg.rdna2Int8 = 3;    // 50% FAST
+                        cfg.neuralScale = 50;
+                    }
+                } else if (isRdna3) {
+                    cfg.neuralScale = (opt == 0) ? 100 : ((opt == 1) ? 75 : 50);
                 }
                 changed = true;
                 m_restartToastUntilTick = nowMs + 2800ULL;
                 m_toastUntilTick = std::max(m_toastUntilTick, m_restartToastUntilTick);
             };
 
-            // Direct mouse-click support on MODE pills, RDNA 2 [100%][75%][50%] pills, and header badge!
+            // Direct mouse-click support across BOTH Modern TrueType layouts (exact dynamic hitboxes) AND Classic layout!
             if (trigLClick && gameHwnd) {
                 POINT pt{};
                 if (GetCursorPos(&pt) && ScreenToClient(gameHwnd, &pt)) {
                     int lx = pt.x - (int)OVERLAY_POS_X;
                     int ly = pt.y - (int)OVERLAY_POS_Y;
-                    if (ly >= 34 && ly < 58) {
-                        int mClick = -1;
-                        if      (lx >=  82 && lx < 148) mClick = MODE_DFG;
-                        else if (lx >= 154 && lx < 208) mClick = 2;
-                        else if (lx >= 214 && lx < 268) mClick = 3;
-                        else if (lx >= 274 && lx < 328) mClick = 4;
-                        else if (lx >= 334 && lx < 388) mClick = 5;
-                        else if (lx >= 394 && lx < 448) mClick = 6;
-                        if (mClick >= 0) {
-                            commitTyping(changed);
-                            m_selectedRow = 0;
-                            if (cfg.selectedMode != mClick) { cfg.selectedMode = mClick; changed = true; }
+                    const int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
+                    if (curTh != THEME_CLASSIC && m_hasModernHitMap) {
+                        static const int kMfgVals[6] = {MODE_DFG, 2, 3, 4, 5, 6};
+                        bool handled = false;
+                        for (int i = 0; i < 6; i++) {
+                            if (m_hitMap.mfgPill[i].hit(lx, ly)) {
+                                commitTyping(changed);
+                                m_selectedRow = 0;
+                                if (cfg.selectedMode != kMfgVals[i]) { cfg.selectedMode = kMfgVals[i]; changed = true; }
+                                handled = true; break;
+                            }
                         }
-                    } else if (isRdna2 && ly >= 114 && ly < 138) {
-                        int rClick = -1;
-                        if      (lx >=  82 && lx < 160) rClick = 0;
-                        else if (lx >= 166 && lx < 232) rClick = 1;
-                        else if (lx >= 238 && lx < 304) rClick = 2;
-                        if (rClick >= 0) {
+                        if (!handled && m_hitMap.vrrRow.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = 1;
+                            if (cfg.vrrMode == VRR_AUTO)      cfg.vrrMode = VRR_OFF;
+                            else if (cfg.vrrMode == VRR_OFF)  cfg.vrrMode = VRR_MANUAL;
+                            else                              cfg.vrrMode = VRR_AUTO;
+                            if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) cfg.vrrManualHz = detectedMonHz;
+                            changed = true; handled = true;
+                        }
+                        if (!handled && m_hitMap.dfgRow.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = 2;
+                            cfg.dfgAuto = !cfg.dfgAuto;
+                            changed = true; handled = true;
+                        }
+                        if (!handled && canLiveScale) {
+                            for (int i = 0; i < 3; i++) {
+                                if (m_hitMap.modePill[i].hit(lx, ly)) {
+                                    commitTyping(changed);
+                                    m_selectedRow = 3;
+                                    applyLiveScaleOpt(i);
+                                    handled = true; break;
+                                }
+                            }
+                        }
+                        if (!handled && m_hitMap.themePrev.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = themeRowIdx;
+                            cfg.overlayTheme = (curTh + OVERLAY_THEME_COUNT - 1) % OVERLAY_THEME_COUNT;
+                            changed = true; handled = true;
+                        }
+                        if (!handled && m_hitMap.themeNext.hit(lx, ly)) {
+                            commitTyping(changed);
+                            m_selectedRow = themeRowIdx;
+                            cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
+                            changed = true; handled = true;
+                        }
+                        if (!handled && canLiveScale && m_hitMap.hdrBadge.hit(lx, ly)) {
                             commitTyping(changed);
                             m_selectedRow = 3;
-                            applyRdna2Opt(rClick);
                         }
-                    } else if (isRdna2 && lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
-                        commitTyping(changed);
-                        m_selectedRow = 3;
+                    } else {
+                        const int themeY0 = canLiveScale ? 140 : 114;
+                        if (ly >= 34 && ly < 58) {
+                            int mClick = -1;
+                            if      (lx >=  82 && lx < 148) mClick = MODE_DFG;
+                            else if (lx >= 154 && lx < 208) mClick = 2;
+                            else if (lx >= 214 && lx < 268) mClick = 3;
+                            else if (lx >= 274 && lx < 328) mClick = 4;
+                            else if (lx >= 334 && lx < 388) mClick = 5;
+                            else if (lx >= 394 && lx < 448) mClick = 6;
+                            if (mClick >= 0) {
+                                commitTyping(changed);
+                                m_selectedRow = 0;
+                                if (cfg.selectedMode != mClick) { cfg.selectedMode = mClick; changed = true; }
+                            }
+                        } else if (canLiveScale && ly >= 114 && ly < 138) {
+                            int rClick = -1;
+                            if      (lx >=  82 && lx < 160) rClick = 0;
+                            else if (lx >= 166 && lx < 232) rClick = 1;
+                            else if (lx >= 238 && lx < 304) rClick = 2;
+                            if (rClick >= 0) {
+                                commitTyping(changed);
+                                m_selectedRow = 3;
+                                applyLiveScaleOpt(rClick);
+                            }
+                        } else if (ly >= themeY0 && ly < themeY0 + 24) {
+                            if (lx >= 94 && lx < 136) {
+                                commitTyping(changed);
+                                m_selectedRow = themeRowIdx;
+                                cfg.overlayTheme = (curTh + OVERLAY_THEME_COUNT - 1) % OVERLAY_THEME_COUNT;
+                                changed = true;
+                            } else if (lx >= 140 && lx < 304) {
+                                commitTyping(changed);
+                                m_selectedRow = themeRowIdx;
+                                cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
+                                changed = true;
+                            }
+                        } else if (canLiveScale && lx >= (int)m_lastHeaderPillX0 && lx < (int)m_lastHeaderPillX1 && ly >= 4 && ly < 28) {
+                            commitTyping(changed);
+                            m_selectedRow = 3;
+                        }
                     }
                 }
             }
@@ -898,26 +1004,35 @@ public:
                         }
                     }
                 }
-            } else if (isRdna2 && m_selectedRow == 3) {
-                // Row 3 (RDNA 2 ONLY): Dedicated live Neural Resolution switcher: [100%] (BALANCED) / [75%] (FAST) / [50%] (FAST MAX)
+            } else if (canLiveScale && m_selectedRow == 3) {
+                // Row 3 (RDNA 3 & RDNA 2): Dedicated live Neural Resolution switcher: [100%] / [75%] / [50%]
                 const int curEffPct = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
-                const int curOpt = (cfg.rdna2Int8 == 3) ? ((curEffPct == 50) ? 2 : 1)
-                                 : ((cfg.rdna2Int8 == 2) ? 0 : -1);
+                const int curOpt = isRdna2
+                    ? ((cfg.rdna2Int8 == 3) ? ((curEffPct == 50) ? 2 : 1) : ((cfg.rdna2Int8 == 2) ? 0 : -1))
+                    : ((cfg.neuralScale == 50) ? 2 : ((cfg.neuralScale == 75) ? 1 : 0));
                 if (trigLeft) {
-                    applyRdna2Opt((curOpt < 0) ? 0 : (curOpt + 2) % 3);
+                    applyLiveScaleOpt((curOpt < 0) ? 0 : (curOpt + 2) % 3);
                 } else if (trigRight || trigEnter) {
-                    applyRdna2Opt((curOpt < 0) ? 0 : (curOpt + 1) % 3);
+                    applyLiveScaleOpt((curOpt < 0) ? 0 : (curOpt + 1) % 3);
                 } else if (pressedDigit == 1) {
-                    applyRdna2Opt(0);
+                    applyLiveScaleOpt(0);
                 } else if (pressedDigit == 2) {
-                    applyRdna2Opt(1);
+                    applyLiveScaleOpt(1);
                 } else if (pressedDigit == 3) {
-                    applyRdna2Opt(2);
+                    applyLiveScaleOpt(2);
                 }
-            } else if (m_selectedRow == (isRdna2 ? 4 : 3)) {
-                // COLLECT LOG [ENTER] (no-op when Telemetry=0)
-                if (telemetryEnabled && trigEnter) {
-                    if (outCollectLog) *outCollectLog = true;
+            } else if (m_selectedRow == themeRowIdx) {
+                // Dedicated live Overlay Theme selector (all GPUs, 0.0ms instant apply + saved to INI)
+                int curTh = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
+                if (trigLeft) {
+                    cfg.overlayTheme = (curTh + OVERLAY_THEME_COUNT - 1) % OVERLAY_THEME_COUNT;
+                    changed = true;
+                } else if (trigRight || trigEnter) {
+                    cfg.overlayTheme = (curTh + 1) % OVERLAY_THEME_COUNT;
+                    changed = true;
+                } else if (pressedDigit >= 1 && pressedDigit <= OVERLAY_THEME_COUNT) {
+                    int nextTh = pressedDigit - 1;
+                    if (cfg.overlayTheme != nextTh) { cfg.overlayTheme = nextTh; changed = true; }
                 }
             }
         }
@@ -972,35 +1087,123 @@ public:
 
         const uint64_t nowTick = GetTickCount64();
         const bool isRdna2 = (backendArchGen == 2 || backendArchGen == 28 || backendArchGen == 29 || backendArchGen == 30);
+        const bool isRdna3 = (backendArchGen == 3);
+        const bool canLiveScale = isRdna2 || isRdna3;
         const int liveInt8 = (activeRdna2Int8 >= 0) ? activeRdna2Int8
                            : (backendArchGen == 30 ? 3 : (backendArchGen == 29 ? 2 : (backendArchGen == 28 ? 1 : 0)));
         const int selInt8  = std::clamp(cfg.rdna2Int8, 0, 3);
         const int autoFastPct  = (m_lastDispW >= 3200u) ? 50 : 75;
         const int effScalePct  = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : autoFastPct;
-        const bool pendingRestart   = false; // v1.5.5-preview2+: RDNA 2 profile & FAST scale hot-swap LIVE with zero restart!
-        const bool showLogToast     = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 2 || m_logFeedResult == 3);
-        const bool showLiveProfToast = !showLogToast && isRdna2 && (nowTick < m_restartToastUntilTick);
+        const bool pendingRestart   = false; // Live zero-restart neural scale & profile hot-swap on RDNA 3 & RDNA 2!
+        const bool showLogToast      = (nowTick < m_logFeedUntilTick) && (m_logFeedResult == 1 || m_logFeedResult == 2 || m_logFeedResult == 3);
+        const bool showBenchToast    = !showLogToast && (nowTick < m_benchFeedUntilTick) && (m_benchFeedState == 1 || m_benchFeedState == 2);
+        const bool showLiveProfToast = !showLogToast && !showBenchToast && canLiveScale && (nowTick < m_restartToastUntilTick);
         const bool compact = !m_menuOpen;
-        const UINT pw = compact
-            ? ((showLogToast || showLiveProfToast) ? 448u
+        const int  themeIdx = std::clamp(cfg.overlayTheme, 0, OVERLAY_THEME_COUNT - 1);
+        const int  themeRowIdx = canLiveScale ? 4 : 3;
+        UINT pw = compact
+            ? ((showLogToast || showBenchToast || showLiveProfToast) ? 448u
               : (benchRec ? 416u
               : (fgActive ? ((cfg.selectedMode == MODE_DFG) ? 448u : 400u) : 368u)))
             : OVERLAY_MAX_W;
-        const UINT ph = compact ? 32u : (isRdna2 ? 306u : 280u);
+        UINT ph = compact ? 32u : (canLiveScale ? 332u : 306u);
 
-        const uint32_t rdna2Opt = isRdna2
+        const uint32_t liveScaleOpt = isRdna2
             ? ((selInt8 == 2) ? 0u : ((selInt8 == 3) ? ((effScalePct == 50) ? 2u : 1u) : 3u))
-            : 3u;
+            : (isRdna3
+                ? ((cfg.neuralScale == 50) ? 2u : ((cfg.neuralScale == 75) ? 1u : 0u))
+                : 3u);
         const char* profShort = isRdna2
-            ? ((rdna2Opt == 0u) ? "100% BAL"
-             : ((rdna2Opt == 1u) ? "75% FAST"
-             : ((rdna2Opt == 2u) ? "50% FAST"
+            ? ((liveScaleOpt == 0u) ? "100% BAL"
+             : ((liveScaleOpt == 1u) ? "75% FAST"
+             : ((liveScaleOpt == 2u) ? "50% FAST"
              : ((selInt8 == 1) ? "INI:QLT" : "INI:NAT"))))
-            : ((backendArchGen == 4) ? "RDNA4 FP8"
-             : ((backendArchGen == 3) ? "RDNA3 FP16" : "NATIVE"));
+            : (isRdna3
+                ? ((liveScaleOpt == 0u) ? "100% NAT"
+                 : ((liveScaleOpt == 1u) ? "75% BAL" : "50% FAST"))
+                : ((backendArchGen == 4) ? "RDNA4 FP8" : "NATIVE"));
 
         const int effHz = (cfg.vrrMode == VRR_AUTO) ? (detectedMonHz > 0 ? detectedMonHz : 144) : cfg.vrrManualHz;
         const int vrrOutInt = (cfg.vrrMode == VRR_OFF) ? 0 : (int)std::lround((double)effHz * 0.965);
+        const int dispMonHz = detectedMonHz > 0 ? detectedMonHz : effHz;
+
+        // Modern TrueType + Analytical-SDF path (Themes 1..4: Fluent, Tactical, Minimal, Compact)
+        bool uploadUiTex = false;
+        if (themeIdx != THEME_CLASSIC) {
+            const char* modernModeTag = isRdna2
+                ? ((liveScaleOpt == 0u) ? "Balanced"
+                 : ((liveScaleOpt == 1u) ? "Fast 75%"
+                 : ((liveScaleOpt == 2u) ? "Fast 50%"
+                 : ((selInt8 == 1) ? "INI Quality" : "INI Native"))))
+                : ((liveScaleOpt == 0u) ? "Native"
+                 : ((liveScaleOpt == 1u) ? "Balanced 75%" : "Fast 50%"));
+            char modernBadge[40] = {};
+            if (isRdna2)      snprintf(modernBadge, sizeof(modernBadge), "RDNA2 \x03 %s", modernModeTag);
+            else if (isRdna3) snprintf(modernBadge, sizeof(modernBadge), "RDNA3 \x03 %s", modernModeTag);
+            else if (backendArchGen == 4) snprintf(modernBadge, sizeof(modernBadge), "RDNA4 \x03 FP8");
+            else              snprintf(modernBadge, sizeof(modernBadge), "Native");
+
+            ModernRenderParams mp{};
+            mp.themeId = themeIdx;
+            mp.compact = compact;
+            mp.fgActive = fgActive;
+            mp.canLiveScale = canLiveScale;
+            mp.isRdna3 = isRdna3;
+            mp.isRdna2 = isRdna2;
+            mp.telemetryEnabled = telemetryEnabled;
+            mp.benchRec = benchRec;
+            mp.benchSec = benchSec;
+            mp.selectedMode = cfg.selectedMode;
+            mp.activeMult = activeMult;
+            mp.selectedRow = m_selectedRow;
+            mp.vrrMode = cfg.vrrMode;
+            mp.vrrManualHz = cfg.vrrManualHz;
+            mp.effHz = effHz;
+            mp.dispMonHz = dispMonHz;
+            mp.vrrOutInt = vrrOutInt;
+            mp.dfgAuto = cfg.dfgAuto;
+            mp.dfgTargetFps = cfg.dfgTargetFps;
+            mp.isTyping = m_isTyping;
+            mp.typingVal = m_typingVal;
+            mp.liveScaleOpt = (int)liveScaleOpt;
+            mp.selRdna2Int8 = selInt8;
+            mp.baseFps = baseFps;
+            mp.outFps = outFps;
+            mp.baseMs = baseMs;
+            mp.outMs = outMs;
+            mp.jitterMs = jitterMs;
+            mp.mlfgGpuMs = mlfgGpuMs;
+            mp.gpuUtilPct = gpuUtilPct;
+            mp.collectLogState = collectLogState;
+            mp.showLogToast = showLogToast;
+            mp.logFeedResult = m_logFeedResult;
+            mp.logFeedFolder = m_logFeedFolder;
+            mp.showBenchToast = showBenchToast;
+            mp.benchFeedState = m_benchFeedState;
+            mp.showLiveProfToast = showLiveProfToast;
+            mp.archBadge = modernBadge;
+            mp.modeTag = modernModeTag;
+            mp.menuKeyLabel = m_menuKeyLabel;
+            mp.fpsKeyLabel = m_fpsKeyLabel;
+
+            const uint64_t ctrlHash = computeModernCtrlHash(mp);
+            const uint64_t fullHash = computeModernUiHash(mp, ctrlHash);
+            const bool ctrlChanged = (!m_uiValid || ctrlHash != m_lastUiCtrlHash);
+            const bool statDue     = (fullHash != m_lastUiHash) && ((nowTick - m_lastUiUploadTick) >= 125ULL);
+            if (ctrlChanged || statDue) {
+                m_modernCanvas.render(mp, m_cachedModernW, m_cachedModernH, m_hitMap);
+                m_hasModernHitMap = !compact;
+                m_lastUiCtrlHash = ctrlHash;
+                m_lastUiHash = fullHash;
+                m_lastUiUploadTick = nowTick;
+                m_uiValid = true;
+                uploadUiTex = true;
+            }
+            pw = std::min<UINT>(m_cachedModernW, OVERLAY_MAX_W);
+            ph = std::min<UINT>(m_cachedModernH, OVERLAY_MAX_H);
+        } else {
+            m_hasModernHitMap = false;
+        }
 
         OverlayCB cb = {};
         cb.panelW = pw;
@@ -1008,14 +1211,20 @@ public:
         cb.selectedMode = (uint32_t)cfg.selectedMode;
         cb.compactMode = compact ? 1u : 0u;
         cb.transferMode = detectTransferMode(bbDesc.Format, knownTransferFunc);
-        cb.numRows = compact ? 1u : (isRdna2 ? 12u : 11u);
+        cb.numRows = compact ? 1u : (canLiveScale ? 13u : 12u);
         cb.selectedRow = (uint32_t)m_selectedRow;
         cb.activeMult = (uint32_t)activeMult;
         cb.telemetryEnabled = telemetryEnabled ? 1u : 0u;
+        cb.headerPillFlags =
+            (canLiveScale ? 4u : 0u) |
+            ((liveScaleOpt & 3u) << 5u) |
+            (((uint32_t)themeIdx & 15u) << 8u);
         memset(cb.textPacked, ' ', sizeof(cb.textPacked));
 
         char line[96];
-        if (compact) {
+        if (themeIdx != THEME_CLASSIC) {
+            // Modern TrueType canvas already rendered & composited via g_uiTex SRV (no 5x7 text packing needed)
+        } else if (compact) {
             char msBuf[16];
             if (mlfgGpuMs >= 10.0f)      snprintf(msBuf, sizeof(msBuf), "%.1fms", mlfgGpuMs);
             else if (mlfgGpuMs > 0.05f)  snprintf(msBuf, sizeof(msBuf), "%.2fms", mlfgGpuMs);
@@ -1024,11 +1233,19 @@ public:
             if (showLogToast) {
                 if (m_logFeedResult == 2) {
                     snprintf(line, sizeof(line), "LOG SAVED: %.24s", m_logFeedFolder[0] ? m_logFeedFolder : "GAME DIR");
-                } else {
+                } else if (m_logFeedResult == 3) {
                     snprintf(line, sizeof(line), "LOG FAILED");
+                } else {
+                    snprintf(line, sizeof(line), "COLLECTING LOG...");
+                }
+            } else if (showBenchToast) {
+                if (m_benchFeedState == 1) {
+                    snprintf(line, sizeof(line), "BENCHMARK STARTED [F7 STOP]");
+                } else {
+                    snprintf(line, sizeof(line), "BENCHMARK SAVED (CSV+REPORT)");
                 }
             } else if (showLiveProfToast) {
-                snprintf(line, sizeof(line), "RDNA2 RES: %s (LIVE)", profShort);
+                snprintf(line, sizeof(line), "%s MODE: %s (LIVE)", isRdna3 ? "RDNA3" : "RDNA2", profShort);
             } else if (benchRec) {
                 int sec = (int)benchSec;
                 if (fgActive) {
@@ -1049,8 +1266,9 @@ public:
         } else {
             // Row 0: Left title + right-aligned architecture/status badge
             char hdrBtn[32];
-            if (isRdna2) snprintf(hdrBtn, sizeof(hdrBtn), "RDNA2 %s", profShort);
-            else         snprintf(hdrBtn, sizeof(hdrBtn), "%s", profShort);
+            if (isRdna2)      snprintf(hdrBtn, sizeof(hdrBtn), "RDNA2 %s", profShort);
+            else if (isRdna3) snprintf(hdrBtn, sizeof(hdrBtn), "RDNA3 %s", profShort);
+            else              snprintf(hdrBtn, sizeof(hdrBtn), "%s", profShort);
             char hdrLine[81];
             memset(hdrLine, ' ', 80);
             hdrLine[80] = '\0';
@@ -1062,16 +1280,17 @@ public:
             memcpy(hdrLine + bcol, hdrBtn, cpy);
             writeRow(cb, 0, hdrLine);
 
-            uint32_t pillX0 = 14u + (uint32_t)bcol * 12u - 6u;
-            uint32_t pillX1 = 500u;
+            uint32_t pillX0 = 14u + (uint32_t)bcol * 12u - 7u;
+            uint32_t pillX1 = 502u;
             cb.headerPillX0 = pillX0;
             cb.headerPillX1 = pillX1;
             cb.headerPillFlags =
-                (isRdna2 ? 4u : 0u) |
-                ((rdna2Opt & 3u) << 5u);
+                (canLiveScale ? 4u : 0u) |
+                ((liveScaleOpt & 3u) << 5u) |
+                (((uint32_t)themeIdx & 15u) << 8u);
             m_lastHeaderPillX0 = pillX0;
             m_lastHeaderPillX1 = pillX1;
-            writeRow(cb, 1, "MODE: [DFG] [2X] [3X] [4X] [5X] [6X]");
+            writeRow(cb, 1, "MFG : [DFG] [2X] [3X] [4X] [5X] [6X]");
 
             if (cfg.vrrMode == VRR_AUTO) {
                 snprintf(line, sizeof(line), "VRR : [X] AUTO %3dHZ (%3d FPS)", effHz, vrrOutInt);
@@ -1098,90 +1317,135 @@ public:
             }
             writeRow(cb, 3, line);
 
-            // Row 4 (RDNA 2 ONLY): Always-visible glowing [100%] [75%] [50%] Neural Resolution switcher!
+            // Row 4 (RDNA 3 & RDNA 2): Always-visible glowing [100%] [75%] [50%] live profile switcher!
             uint32_t rOff = 0u;
-            if (isRdna2) {
-                const char* rTag = (rdna2Opt == 0u) ? "BALANCED"
-                                 : ((rdna2Opt == 1u) ? "FAST 75%"
-                                 : ((rdna2Opt == 2u) ? "FAST 50%"
-                                 : ((selInt8 == 1) ? "INI:QLT" : "INI:NAT")));
-                snprintf(line, sizeof(line), "RES : [100%%] [75%%] [50%%]  %s", rTag);
+            if (canLiveScale) {
+                const char* rTag = isRdna2
+                    ? ((liveScaleOpt == 0u) ? "BALANCED"
+                     : ((liveScaleOpt == 1u) ? "FAST 75%"
+                     : ((liveScaleOpt == 2u) ? "FAST 50%"
+                     : ((selInt8 == 1) ? "INI:QLT" : "INI:NAT"))))
+                    : ((liveScaleOpt == 0u) ? "NATIVE"
+                     : ((liveScaleOpt == 1u) ? "BAL 75%" : "FAST 50%"));
+                snprintf(line, sizeof(line), "MODE: [100%%] [75%%] [50%%]  %s", rTag);
                 writeRow(cb, 4, line);
                 rOff = 1u;
             }
 
-            const int dispMonHz = detectedMonHz > 0 ? detectedMonHz : effHz;
+            // Live Overlay Theme switcher (all GPUs — 0=CLASSIC saved, 1..4 modern TrueType layouts)
+            snprintf(line, sizeof(line), "THEME: [<] %9s [>]  %d/%d %s",
+                overlayThemeDisplay9(themeIdx), themeIdx + 1, OVERLAY_THEME_COUNT, overlayThemeTag(themeIdx));
+            writeRow(cb, 4u + rOff, line);
+
             if (fgActive) {
                 snprintf(line, sizeof(line), "BASE: %5.1f FPS   |  %5.1f MS", baseFps, baseMs);
-                writeRow(cb, 4u + rOff, line);
-                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %5.1f MS  [%dX]", outFps, outMs, activeMult);
                 writeRow(cb, 5u + rOff, line);
-                snprintf(line, sizeof(line), "JIT : %5.2f MS    |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
+                snprintf(line, sizeof(line), "OUT : %5.1f FPS   |  %5.1f MS  [%dX]", outFps, outMs, activeMult);
                 writeRow(cb, 6u + rOff, line);
+                snprintf(line, sizeof(line), "JIT : %5.2f MS    |  GPU : %3.0f%%", jitterMs, gpuUtilPct);
+                writeRow(cb, 7u + rOff, line);
                 if (mlfgGpuMs > 0.05f) {
                     snprintf(line, sizeof(line), "MLFG: %5.2f MS    |  MON : %3d HZ", mlfgGpuMs, dispMonHz);
                 } else {
                     snprintf(line, sizeof(line), "MLFG:   --  MS    |  MON : %3d HZ", dispMonHz);
                 }
-                writeRow(cb, 7u + rOff, line);
+                writeRow(cb, 8u + rOff, line);
             } else {
                 snprintf(line, sizeof(line), "STAT: FG OFF      |  %5.1f FPS", baseFps);
-                writeRow(cb, 4u + rOff, line);
+                writeRow(cb, 5u + rOff, line);
                 if (cfg.selectedMode == MODE_DFG) {
                     snprintf(line, sizeof(line), "NEXT: DFG AUTO    |  %3d FPS", cfg.dfgAuto ? vrrOutInt : cfg.dfgTargetFps);
                 } else {
                     snprintf(line, sizeof(line), "NEXT: FIXED %dX    |  FRAME GEN", cfg.selectedMode);
                 }
-                writeRow(cb, 5u + rOff, line);
-                snprintf(line, sizeof(line), "GPU : %3.0f%%        |  MON : %3d HZ", gpuUtilPct, dispMonHz);
                 writeRow(cb, 6u + rOff, line);
+                snprintf(line, sizeof(line), "GPU : %3.0f%%        |  MON : %3d HZ", gpuUtilPct, dispMonHz);
+                writeRow(cb, 7u + rOff, line);
                 if (benchRec) {
                     int sec = (int)benchSec;
                     snprintf(line, sizeof(line), "REC : %02d:%02d LIVE  |  [F7] SAVE", sec / 60, sec % 60);
                 } else {
                     snprintf(line, sizeof(line), "REC : [F7] BENCH  |  CSV EXPORT");
                 }
-                writeRow(cb, 7u + rOff, line);
+                writeRow(cb, 8u + rOff, line);
             }
 
-            if (isRdna2 && m_selectedRow == 3) {
-                writeRow(cb, 8u + rOff, "[L/R/1-3] RDNA2 LIVE: [100%] BALANCED  [75%] FAST  [50%] MAX");
+            if (canLiveScale && m_selectedRow == 3) {
+                if (isRdna3) {
+                    writeRow(cb, 9u + rOff, "[L/R/1-3] RDNA3 MODE: [100%] NATIVE  [75%] BALANCED  [50%] FAST");
+                } else {
+                    writeRow(cb, 9u + rOff, "[L/R/1-3] RDNA2 MODE: [100%] BALANCED  [75%] FAST 75%  [50%] FAST 50%");
+                }
+            } else if (m_selectedRow == themeRowIdx) {
+                writeRow(cb, 9u + rOff, "[L/R/1-5] THEME: 1:CLASSIC 2:FLUENT 3:TACTICAL 4:MINIMAL 5:COMPACT");
             } else {
-                writeRow(cb, 8u + rOff, "[UP/DN] ROW  [ENTER] SELECT/TOGGLE  [L/R] ADJUST");
+                writeRow(cb, 9u + rOff, "[UP/DN] ROW  [ENTER] SELECT/TOGGLE  [L/R] ADJUST");
             }
-            snprintf(line, sizeof(line), "[1-6] MODE  [%s] FPS HUD  [F7] BENCH  [SHIFT] STEP", m_fpsKeyLabel);
-            writeRow(cb, 9u + rOff, line);
+            snprintf(line, sizeof(line), "[1-6] MFG  [%s] FPS HUD  [F6] COLLECT LOG  [F7] BENCH  [SHIFT] STEP", m_fpsKeyLabel);
+            writeRow(cb, 10u + rOff, line);
             {
                 char bot[96];
                 memset(bot, ' ', 80);
                 bot[80] = '\0';
-                char leftTxt[64];
+                char leftTxt[80];
                 snprintf(leftTxt, sizeof(leftTxt), "[F12]DFG [F9-11]2-4X [SH+F10/11]5/6X [%s]HIDE", m_menuKeyLabel);
-                size_t llen = std::min<size_t>(strlen(leftTxt), 49u);
+                size_t llen = std::min<size_t>(strlen(leftTxt), 50u);
                 memcpy(bot, leftTxt, llen);
-                char rightBuf[32];
-                if (showLogToast) {
-                    if (m_logFeedResult == 2) {
-                        snprintf(rightBuf, sizeof(rightBuf), "LOG SAVED: %.18s", m_logFeedFolder[0] ? m_logFeedFolder : "GAME DIR");
+                if (showLogToast || showBenchToast || collectLogState == 1) {
+                    char rightBuf[32];
+                    if (showLogToast) {
+                        if (m_logFeedResult == 2) {
+                            snprintf(rightBuf, sizeof(rightBuf), "LOG SAVED: %.16s", m_logFeedFolder[0] ? m_logFeedFolder : "GAME DIR");
+                        } else if (m_logFeedResult == 3) {
+                            snprintf(rightBuf, sizeof(rightBuf), "LOG FAILED");
+                        } else {
+                            snprintf(rightBuf, sizeof(rightBuf), "SAVING LOG...");
+                        }
+                    } else if (showBenchToast) {
+                        snprintf(rightBuf, sizeof(rightBuf), (m_benchFeedState == 1) ? "BENCH REC STARTED" : "BENCHMARK SAVED!");
                     } else {
-                        snprintf(rightBuf, sizeof(rightBuf), "LOG FAILED");
+                        snprintf(rightBuf, sizeof(rightBuf), "SAVING LOG...");
                     }
-                } else if (collectLogState == 1) {
-                    snprintf(rightBuf, sizeof(rightBuf), "COLLECT LOG [SAVING]");
-                } else {
-                    snprintf(rightBuf, sizeof(rightBuf), "COLLECT LOG [ENTER]");
+                    size_t rlen = strlen(rightBuf);
+                    size_t rcol = (rlen < 80u && (80u - rlen) >= 52u) ? (80u - rlen) : 52u;
+                    size_t cpy  = std::min<size_t>(rlen, 80u - rcol);
+                    memcpy(bot + rcol, rightBuf, cpy);
                 }
-                size_t rlen = strlen(rightBuf);
-                size_t rcol = (rlen < 80u && (80u - rlen) >= 50u) ? (80u - rlen) : 50u;
-                size_t cpy  = std::min<size_t>(rlen, 80u - rcol);
-                memcpy(bot + rcol, rightBuf, cpy);
-                writeRow(cb, 10u + rOff, bot);
+                writeRow(cb, 11u + rOff, bot);
             }
         }
 
         const UINT cbSlot = (m_cbSlotIdx++) % CB_SLOTS;
         const UINT cbOffset = cbSlot * CB_STRIDE;
         memcpy(m_cbMapped + cbOffset, &cb, sizeof(cb));
+
+        // 0. If Modern TrueType canvas changed on CPU, upload RGBA8 patch into m_uiTex via 4-slot upload ring
+        if (uploadUiTex && m_uiTex && m_uiUpload && m_uiMapped && m_modernCanvas.rgbaData()) {
+            const UINT slot = (m_uiRingIdx++) % UI_RING_SLOTS;
+            const UINT64 slotOff = (UINT64)slot * m_uiSlotStride;
+            const uint8_t* srcRgba = m_modernCanvas.rgbaData();
+            const UINT rowBytes = pw * 4u;
+            uint8_t* dstPtr = m_uiMapped + slotOff;
+            for (UINT y = 0; y < ph; y++) {
+                memcpy(dstPtr + (size_t)y * (size_t)m_uiFp.Footprint.RowPitch, srcRgba + (size_t)y * (size_t)rowBytes, rowBytes);
+            }
+            D3D12_RESOURCE_BARRIER ub0{};
+            ub0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            ub0.Transition = {m_uiTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+            cl->ResourceBarrier(1, &ub0);
+
+            D3D12_TEXTURE_COPY_LOCATION uiDst{}; uiDst.pResource = m_uiTex; uiDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION uiSrc{}; uiSrc.pResource = m_uiUpload; uiSrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            uiSrc.PlacedFootprint = m_uiFp;
+            uiSrc.PlacedFootprint.Offset = slotOff;
+            D3D12_BOX uiBox = {0, 0, 0, pw, ph, 1};
+            cl->CopyTextureRegion(&uiDst, 0, 0, 0, &uiSrc, &uiBox);
+
+            D3D12_RESOURCE_BARRIER ub1{};
+            ub1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            ub1.Transition = {m_uiTex, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            cl->ResourceBarrier(1, &ub1);
+        }
 
         // 1. Copy region from backBuffer (PRESENT -> COPY_SOURCE) into m_patchTex
         D3D12_RESOURCE_BARRIER b1[2] = {};
@@ -1230,8 +1494,9 @@ public:
     }
 
 private:
-    static constexpr UINT CB_STRIDE = 1024u;
+    static constexpr UINT CB_STRIDE = 1280u;
     static constexpr UINT CB_SLOTS  = 64u;
+    static constexpr UINT UI_RING_SLOTS = 8u;
     static_assert(sizeof(OverlayCB) <= CB_STRIDE, "OverlayCB exceeds CB_STRIDE");
 
     ID3D12Device* m_dev = nullptr;
@@ -1240,12 +1505,79 @@ private:
     ID3D12PipelineState* m_pso = nullptr;
     ID3D12DescriptorHeap* m_descHeap = nullptr;
     ID3D12Resource* m_patchTex = nullptr;
+    ID3D12Resource* m_uiTex = nullptr;
+    ID3D12Resource* m_uiUpload = nullptr;
+    uint8_t*        m_uiMapped = nullptr;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT m_uiFp{};
+    UINT64          m_uiSlotStride = 0;
+    UINT            m_uiRingIdx = 0;
+    bool            m_uiValid = false;
+    uint64_t        m_lastUiHash = 0;
+    uint64_t        m_lastUiCtrlHash = 0;
+    uint64_t        m_lastUiUploadTick = 0;
+    UINT            m_cachedModernW = OVERLAY_MAX_W;
+    UINT            m_cachedModernH = 368u;
+    ModernOverlayCanvas m_modernCanvas;
+    UiHitMap        m_hitMap{};
+    bool            m_hasModernHitMap = false;
+
     ID3D12Resource* m_cbUpload = nullptr;
     uint8_t*        m_cbMapped = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS m_cbGpuVa = 0;
     UINT            m_cbSlotIdx = 0;
     uint64_t        m_lastPollTick = 0;
     uint64_t        m_initFailTick = 0;
+
+    static uint64_t computeModernCtrlHash(const ModernRenderParams& p) {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        auto mixStr = [&](const char* s) {
+            if (!s) return;
+            for (const unsigned char* q = (const unsigned char*)s; *q; ++q) mix(*q);
+            mix(0xFFu);
+        };
+        mix((uint64_t)p.themeId);
+        mix((uint64_t)(p.compact ? 1 : 0) | ((uint64_t)(p.fgActive ? 2 : 0)) | ((uint64_t)(p.canLiveScale ? 4 : 0)) |
+            ((uint64_t)(p.isRdna3 ? 8 : 0)) | ((uint64_t)(p.isRdna2 ? 16 : 0)) | ((uint64_t)(p.telemetryEnabled ? 32 : 0)) |
+            ((uint64_t)(p.benchRec ? 64 : 0)) | ((uint64_t)(p.dfgAuto ? 128 : 0)) | ((uint64_t)(p.isTyping ? 256 : 0)) |
+            ((uint64_t)(p.showLogToast ? 512 : 0)) | ((uint64_t)(p.showLiveProfToast ? 1024 : 0)) |
+            ((uint64_t)(p.showBenchToast ? 2048 : 0)));
+        mix((uint64_t)p.benchFeedState);
+        mix((uint64_t)p.selectedMode);
+        mix((uint64_t)p.activeMult);
+        mix((uint64_t)p.selectedRow);
+        mix((uint64_t)p.vrrMode);
+        mix((uint64_t)p.vrrManualHz);
+        mix((uint64_t)p.effHz);
+        mix((uint64_t)p.dispMonHz);
+        mix((uint64_t)p.vrrOutInt);
+        mix((uint64_t)p.dfgTargetFps);
+        mix((uint64_t)p.typingVal);
+        mix((uint64_t)p.liveScaleOpt);
+        mix((uint64_t)p.selRdna2Int8);
+        mix((uint64_t)p.collectLogState);
+        mix((uint64_t)p.logFeedResult);
+        mixStr(p.archBadge);
+        mixStr(p.modeTag);
+        mixStr(p.logFeedFolder);
+        mixStr(p.menuKeyLabel);
+        mixStr(p.fpsKeyLabel);
+        return h;
+    }
+
+    static uint64_t computeModernUiHash(const ModernRenderParams& p, uint64_t ctrlHash) {
+        uint64_t h = ctrlHash;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        mix((uint64_t)(int)p.benchSec);
+        mix((uint64_t)(int)lroundf(p.baseFps * 10.0f));
+        mix((uint64_t)(int)lroundf(p.outFps * 10.0f));
+        mix((uint64_t)(int)lroundf(p.baseMs * 10.0f));
+        mix((uint64_t)(int)lroundf(p.outMs * 10.0f));
+        mix((uint64_t)(int)lroundf(p.jitterMs * 100.0f));
+        mix((uint64_t)(int)lroundf(p.mlfgGpuMs * 100.0f));
+        mix((uint64_t)(int)lroundf(p.gpuUtilPct));
+        return h;
+    }
 
     static DXGI_FORMAT stripSrgb(DXGI_FORMAT f) {
         if (f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_R8G8B8A8_TYPELESS) return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1267,7 +1599,7 @@ private:
         return 0u;
     }
     static void writeRow(OverlayCB& cb, uint32_t row, const char* s) {
-        if (row >= 12u || !s) return;
+        if (row >= 13u || !s) return;
         uint8_t* dst = (uint8_t*)cb.textPacked + row * 80u;
         for (uint32_t i = 0; i < 80u && s[i] != '\0'; i++) {
             char c = s[i];
@@ -1278,25 +1610,30 @@ private:
     }
 
     bool ensureResources(ID3D12Device* dev, DXGI_FORMAT uavFmt) {
-        if (m_dev == dev && m_patchFmt == uavFmt && m_pso && m_patchTex && m_cbUpload && m_cbMapped) return true;
+        if (m_dev == dev && m_patchFmt == uavFmt && m_pso && m_patchTex && m_uiTex && m_uiUpload && m_uiMapped && m_cbUpload && m_cbMapped) return true;
         uint64_t now = GetTickCount64();
         if (m_initFailTick != 0 && now >= m_initFailTick && (now - m_initFailTick) < 2000ULL) return false;
         releaseGpu();
         m_dev = dev;
 
-        D3D12_DESCRIPTOR_RANGE uavRange = {};
-        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        uavRange.NumDescriptors = 1;
-        uavRange.BaseShaderRegister = 0;
-        uavRange.RegisterSpace = 0;
-        uavRange.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+        ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        ranges[0].NumDescriptors = 1;
+        ranges[0].BaseShaderRegister = 0;
+        ranges[0].RegisterSpace = 0;
+        ranges[0].OffsetInDescriptorsFromTableStart = 0;
+        ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges[1].NumDescriptors = 1;
+        ranges[1].BaseShaderRegister = 0;
+        ranges[1].RegisterSpace = 0;
+        ranges[1].OffsetInDescriptorsFromTableStart = 1;
 
         D3D12_ROOT_PARAMETER params[2] = {};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor = {0, 0};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[1].DescriptorTable = {1, &uavRange};
+        params[1].DescriptorTable = {2, ranges};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
@@ -1323,7 +1660,7 @@ private:
 
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 1;
+        hd.NumDescriptors = 2;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_descHeap)))) {
             releaseGpu(); return false;
@@ -1344,15 +1681,62 @@ private:
             releaseGpu(); return false;
         }
 
+        // Modern TrueType RGBA8 UI texture (SRV at descriptor slot 1)
+        D3D12_RESOURCE_DESC uiTd = {};
+        uiTd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        uiTd.Width = OVERLAY_MAX_W;
+        uiTd.Height = OVERLAY_MAX_H;
+        uiTd.DepthOrArraySize = 1;
+        uiTd.MipLevels = 1;
+        uiTd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uiTd.SampleDesc.Count = 1;
+        if (FAILED(dev->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &uiTd,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&m_uiTex)))) {
+            releaseGpu(); return false;
+        }
+
+        const UINT descInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE hCpu = m_descHeap->GetCPUDescriptorHandleForHeapStart();
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavd = {};
         uavd.Format = uavFmt;
         uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        dev->CreateUnorderedAccessView(m_patchTex, nullptr, &uavd, m_descHeap->GetCPUDescriptorHandleForHeapStart());
+        dev->CreateUnorderedAccessView(m_patchTex, nullptr, &uavd, hCpu);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE hSrv = hCpu;
+        hSrv.ptr += descInc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvd = {};
+        srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvd.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(m_uiTex, &srvd, hSrv);
+
+        UINT64 uiTotalBytes = 0;
+        dev->GetCopyableFootprints(&uiTd, 0, 1, 0, &m_uiFp, nullptr, nullptr, &uiTotalBytes);
+        m_uiSlotStride = (uiTotalBytes + 511ULL) & ~511ULL;
 
         D3D12_HEAP_PROPERTIES hpUp = {}; hpUp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC uiBd = {};
+        uiBd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        uiBd.Width = m_uiSlotStride * (UINT64)UI_RING_SLOTS;
+        uiBd.Height = 1; uiBd.DepthOrArraySize = 1; uiBd.MipLevels = 1;
+        uiBd.SampleDesc.Count = 1; uiBd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &uiBd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&m_uiUpload)))) {
+            releaseGpu(); return false;
+        }
+        void* uiMap = nullptr;
+        D3D12_RANGE zeroRange = {0, 0};
+        if (FAILED(m_uiUpload->Map(0, &zeroRange, &uiMap)) || !uiMap) {
+            releaseGpu(); return false;
+        }
+        m_uiMapped = (uint8_t*)uiMap;
+        m_uiRingIdx = 0;
+        m_uiValid = false;
+
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = (UINT64)CB_STRIDE * (UINT64)CB_SLOTS; // 64-slot x 1024 B CB ring (covers 48+ in-flight 6X sub-frames)
+        bd.Width = (UINT64)CB_STRIDE * (UINT64)CB_SLOTS; // 64-slot x 1280 B CB ring (covers 48+ in-flight 6X sub-frames)
         bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(dev->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &bd,
@@ -1361,7 +1745,6 @@ private:
         }
 
         void* mapped = nullptr;
-        D3D12_RANGE zeroRange = {0, 0};
         if (FAILED(m_cbUpload->Map(0, &zeroRange, &mapped)) || !mapped) {
             releaseGpu(); return false;
         }
