@@ -42,6 +42,21 @@ enum BenchBucket : int {
     BUCKET_COUNT  = 7
 };
 
+static constexpr int SCALE_COUNT = 3; // 0=100%, 1=75%, 2=50%
+
+static inline int scaleIdxFromBackend(const char* pathStr) {
+    if (!pathStr || !pathStr[0]) return 0;
+    if (strstr(pathStr, "SCALE75") || strstr(pathStr, "75%")) return 1;
+    if (strstr(pathStr, "SCALE50") || strstr(pathStr, "50%")) return 2;
+    return 0;
+}
+
+static inline int scalePctVal(int scaleIdx) {
+    if (scaleIdx == 1) return 75;
+    if (scaleIdx == 2) return 50;
+    return 100;
+}
+
 static inline const char* bucketName(int b) {
     switch (b) {
         case BUCKET_FG_OFF: return "FG=OFF";
@@ -53,6 +68,14 @@ static inline const char* bucketName(int b) {
         case BUCKET_DFG:    return "DFG AUTO";
         default:            return "UNKNOWN";
     }
+}
+
+static inline const char* bucketScaleName(int b, int scaleIdx, char (&tmp)[24]) {
+    if (b == BUCKET_FG_OFF) return "FG=OFF";
+    const char* tag = (b == BUCKET_DFG) ? "DFG"
+                    : (b == BUCKET_2X ? "2X" : (b == BUCKET_3X ? "3X" : (b == BUCKET_4X ? "4X" : (b == BUCKET_5X ? "5X" : (b == BUCKET_6X ? "6X" : "UNK")))));
+    snprintf(tmp, sizeof(tmp), "%-3s %3d%%", tag, scalePctVal(scaleIdx));
+    return tmp;
 }
 
 struct ModeStats {
@@ -138,6 +161,7 @@ struct CsvBenchRow {
     double   elapsedMs;
     int      bucket;
     int      mult;
+    int      scalePct;
     float    baseDtMs;
     float    outDtMs;
     float    cpuMs;
@@ -171,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.5.5-preview.1";
+    std::string versionStr = "1.5.5.5-preview.3";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -374,8 +398,9 @@ public:
     std::atomic<bool> benchRecording{false};
     int64_t  benchStartQpc = 0;
     int64_t  qpcFreq = 0;
-    ModeStats manualBuckets[BUCKET_COUNT];
+    ModeStats manualScaleBuckets[SCALE_COUNT][BUCKET_COUNT];
     std::vector<CsvBenchRow> manualRows;
+    std::atomic<int> activeScaleIdx{0}; // 0=100%, 1=75%, 2=50%
 
     // Rolling 10-30s frametime/jitter sample ring & async [COLLECT LOG] writer
     std::deque<RecentBaseSample> recentBase;
@@ -391,6 +416,7 @@ public:
     struct OutRingEntry {
         uint64_t tickMs;
         int      bucket;
+        uint8_t  scaleIdx;
         float    outDtMs;
         bool     benchRec;
     };
@@ -400,6 +426,7 @@ public:
     uint32_t     outRingHead = 0; // consumer index
     uint32_t     outRingTail = 0; // producer index
     int          lastDrainedOutBucket = -1;
+    int          lastDrainedOutScale  = -1;
 
     // Lock-free fast-path caches for per-frame onPrepDispatch / maybeLogSessionHeader / async F7 export
     std::atomic<bool>     headerMetadataLoggedAtomic{false};
@@ -414,7 +441,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.5.5-preview.1", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.5.5-preview.3", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -442,6 +469,9 @@ public:
     }
 
     void setBackendPath(const char* pathStr, const char* fbReason = nullptr) {
+        if (pathStr) {
+            activeScaleIdx.store(scaleIdxFromBackend(pathStr), std::memory_order_release);
+        }
         {
             std::lock_guard<std::mutex> lk(mtx);
             if (pathStr) prof.backendPath = pathStr;
@@ -662,15 +692,17 @@ public:
             std::lock_guard<std::mutex> lk(mtx);
             for (uint32_t i = 0; i < cnt; ++i) {
                 const OutRingEntry& e = batch[i];
-                if (e.bucket != lastDrainedOutBucket) {
+                const int sc = (e.scaleIdx < SCALE_COUNT) ? (int)e.scaleIdx : 0;
+                if (e.bucket != lastDrainedOutBucket || sc != lastDrainedOutScale) {
                     sessionBuckets[e.bucket].prevOutDtMs = 0.0f;
-                    manualBuckets[e.bucket].prevOutDtMs = 0.0f;
+                    manualScaleBuckets[sc][e.bucket].prevOutDtMs = 0.0f;
                     recentPrevOutDtMs = 0.0f;
                     lastDrainedOutBucket = e.bucket;
+                    lastDrainedOutScale = sc;
                 }
                 sessionBuckets[e.bucket].addOut(e.outDtMs);
                 if (e.benchRec) {
-                    manualBuckets[e.bucket].addOut(e.outDtMs);
+                    manualScaleBuckets[sc][e.bucket].addOut(e.outDtMs);
                 }
                 if (e.outDtMs > 0.25f && e.outDtMs < 250.0f) {
                     float jit = (recentPrevOutDtMs > 0.25f) ? fabsf(e.outDtMs - recentPrevOutDtMs) : 0.0f;
@@ -717,7 +749,8 @@ public:
             }
 
             if (benchRecording.load(std::memory_order_relaxed)) {
-                manualBuckets[bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
+                const int sc = (bucket == BUCKET_FG_OFF) ? 0 : std::clamp(activeScaleIdx.load(std::memory_order_relaxed), 0, SCALE_COUNT - 1);
+                manualScaleBuckets[sc][bucket].addBase(baseDtMs, cpuMs, gpuUtilPct, mlfgMs, vrrWaitMs, vramMB, sharedMB);
                 if (manualRows.size() < 120000) {
                     LARGE_INTEGER nowQ{};
                     QueryPerformanceCounter(&nowQ);
@@ -725,6 +758,7 @@ public:
                     float gpuEst = (gpuUtilPct > 1.0f) ? (baseDtMs * (gpuUtilPct * 0.01f)) : 0.0f;
                     manualRows.push_back({
                         elMs, bucket, fgOn ? activeMult : 1,
+                        (bucket == BUCKET_FG_OFF) ? 100 : scalePctVal(sc),
                         baseDtMs, fgOn ? (baseDtMs / (float)std::max(1, activeMult)) : baseDtMs,
                         cpuMs, gpuEst, mlfgMs, gpuUtilPct, vramMB, budgetMB,
                         prof.renderW, prof.renderH, prof.displayW, prof.displayH
@@ -763,6 +797,7 @@ public:
     void recordOutputPresent(bool fgOn, int selectedMode, int activeMult, float outDtMs) {
         if (!telemetryEnabled.load(std::memory_order_relaxed)) return;
         const int bucket = resolveBucket(fgOn, selectedMode, activeMult);
+        const uint8_t sc = (bucket == BUCKET_FG_OFF) ? 0u : (uint8_t)std::clamp(activeScaleIdx.load(std::memory_order_relaxed), 0, SCALE_COUNT - 1);
         const uint64_t nowTick = GetTickCount64();
         const bool rec = benchRecording.load(std::memory_order_relaxed);
         std::lock_guard<std::mutex> olk(outMtx);
@@ -770,7 +805,7 @@ public:
         if (nextTail == outRingHead) {
             outRingHead = (outRingHead + 1u) & (OUT_RING_CAP - 1u); // overwrite oldest if consumer paused
         }
-        outRing[outRingTail] = { nowTick, bucket, outDtMs, rec };
+        outRing[outRingTail] = { nowTick, bucket, sc, outDtMs, rec };
         outRingTail = nextTail;
     }
 
@@ -780,7 +815,9 @@ public:
         if (!benchRecording.load(std::memory_order_acquire)) {
             drainOutRing();
             std::lock_guard<std::mutex> lk(mtx);
-            for (int i = 0; i < BUCKET_COUNT; ++i) manualBuckets[i].clear();
+            for (int s = 0; s < SCALE_COUNT; ++s) {
+                for (int i = 0; i < BUCKET_COUNT; ++i) manualScaleBuckets[s][i].clear();
+            }
             manualRows.clear();
             manualRows.reserve(16384);
             LARGE_INTEGER nowQ{};
@@ -1025,7 +1062,7 @@ public:
             std::string doc;
             doc.reserve(p->baseSamples.size() * 64 + p->outSamples.size() * 32 + 4096);
             doc += "================================================================================\n";
-            doc += "  RDNA MLFG + MFG DIAGNOSTIC LOG SNAPSHOT (Home -> COLLECT LOG)\n";
+            doc += "  RDNA MLFG + MFG DIAGNOSTIC LOG SNAPSHOT ([F6] COLLECT LOG)\n";
             doc += "================================================================================\n";
             snprintf(buf, sizeof(buf), "  Version         : %s\n", p->prof.versionStr.c_str()); doc += buf;
             snprintf(buf, sizeof(buf), "  Timestamp       : %s\n", isoTime); doc += buf;
@@ -1515,9 +1552,51 @@ private:
             snap.allowAsync ? 1 : 0, snap.hudlessAttached ? 1 : 0, snap.antiLag2Active ? 1 : 0, snap.fovDeg);
     }
 
-    static std::string buildReportText(
-        const GraphicsProfile& prof, const char* title, const char* reason, const ModeStats buckets[BUCKET_COUNT])
-    {
+    static void appendReportRow(std::string& out, const char* rowLabel, const ModeStats& st) {
+        if (st.totalBaseFrames < 5) return;
+        double durSec     = st.sumBaseDtMs / 1000.0;
+        double avgBaseMs  = st.sumBaseDtMs / (double)st.totalBaseFrames;
+        double avgBaseFps = (avgBaseMs > 0.01) ? (1000.0 / avgBaseMs) : 0.0;
+
+        std::vector<float> bSorted = st.baseDtMs;
+        std::sort(bSorted.begin(), bSorted.end());
+        double b99Ms   = percentileSorted(bSorted, 0.99);
+        double b1Low   = (b99Ms > 0.01) ? (1000.0 / b99Ms) : 0.0;
+
+        double b999Ms  = percentileSorted(bSorted, 0.999);
+        double b01Low  = (b999Ms > 0.01) ? (1000.0 / b999Ms) : 0.0;
+        double avgOutMs = avgBaseMs, avgOutFps = avgBaseFps, out1Low = b1Low, out01Low = b01Low, outP99 = b99Ms, jitterMs = 0.0;
+        if (st.totalOutFrames >= 5 && !st.outDtMs.empty()) {
+            avgOutMs  = st.sumOutDtMs / (double)st.totalOutFrames;
+            avgOutFps = (avgOutMs > 0.01) ? (1000.0 / avgOutMs) : 0.0;
+            std::vector<float> oSorted = st.outDtMs;
+            std::sort(oSorted.begin(), oSorted.end());
+            outP99    = percentileSorted(oSorted, 0.99);
+            double o999 = percentileSorted(oSorted, 0.999);
+            out1Low   = (outP99 > 0.01) ? (1000.0 / outP99) : 0.0;
+            out01Low  = (o999 > 0.01)   ? (1000.0 / o999)   : 0.0;
+            jitterMs  = (st.jitterSamples > 0) ? (st.sumOutJitterMs / (double)st.jitterSamples) : 0.0;
+        }
+
+        double avgGpuPct = (st.gpuSamples > 0)  ? (st.sumGpuUtil / (double)st.gpuSamples) : 0.0;
+        double estGpuMs  = (avgGpuPct > 1.0)    ? (avgBaseMs * avgGpuPct * 0.01) : 0.0;
+        double avgCpuMs  = (st.cpuSamples > 0)  ? (st.sumCpuMs / (double)st.cpuSamples) : 0.0;
+        double avgMlfgMs = (st.mlfgSamples > 0) ? (st.sumMlfgGpuMs / (double)st.mlfgSamples) : 0.0;
+        double avgVrrMs  = (st.vrrSamples > 0)  ? (st.sumVrrWaitMs / (double)st.vrrSamples) : 0.0;
+
+        const char* limitStr = (st.gpuSamples > 0) ? "GPU" : "N/A";
+        if (avgVrrMs >= 1.5)                         limitStr = "VRR";
+        else if (avgGpuPct > 1.0 && avgGpuPct < 88.0) limitStr = "CPU";
+
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+            "  %-8s | %5.1fs | %6.1f / %6.1f  | %6.1f / %6.1f / %5.1f | %5.2fms | %4.2fms |  %5.2fms | %4.0f%% (%5.1fms) | %5.1fms | %6u  | %-4s\n",
+            rowLabel, durSec, avgBaseFps, b1Low, avgOutFps, out1Low, out01Low,
+            outP99, jitterMs, avgMlfgMs, avgGpuPct, estGpuMs, avgCpuMs, st.peakVramMB, limitStr);
+        out += buf;
+    }
+
+    static std::string buildReportHeader(const GraphicsProfile& prof, const char* title, const char* reason) {
         char buf[512];
         std::string out;
         out += "\n========================================================================================================================================\n";
@@ -1561,50 +1640,46 @@ private:
         out += "----------------------------------------------------------------------------------------------------------------------------------------\n";
         out += "  MODE     |  TIME  | BASE AVG / 1%LOW | OUT AVG / 1%LOW / 0.1% | OUT P99 | JITTER | MLFG GPU |  GPU% (EST MS)  | CPU MS | VRAM MB | LIMIT\n";
         out += "----------------------------------------------------------------------------------------------------------------------------------------\n";
+        return out;
+    }
 
+    static std::string buildReportText(
+        const GraphicsProfile& prof, const char* title, const char* reason, const ModeStats buckets[BUCKET_COUNT])
+    {
+        std::string out = buildReportHeader(prof, title, reason);
         for (int i = 0; i < BUCKET_COUNT; ++i) {
-            const auto& st = buckets[i];
-            if (st.totalBaseFrames < 5) continue;
+            appendReportRow(out, bucketName(i), buckets[i]);
+        }
+        out += "========================================================================================================================================\n";
+        return out;
+    }
 
-            double durSec     = st.sumBaseDtMs / 1000.0;
-            double avgBaseMs  = st.sumBaseDtMs / (double)st.totalBaseFrames;
-            double avgBaseFps = (avgBaseMs > 0.01) ? (1000.0 / avgBaseMs) : 0.0;
-
-            std::vector<float> bSorted = st.baseDtMs;
-            std::sort(bSorted.begin(), bSorted.end());
-            double b99Ms   = percentileSorted(bSorted, 0.99);
-            double b1Low   = (b99Ms > 0.01) ? (1000.0 / b99Ms) : 0.0;
-
-            double b999Ms  = percentileSorted(bSorted, 0.999);
-            double b01Low  = (b999Ms > 0.01) ? (1000.0 / b999Ms) : 0.0;
-            double avgOutMs = avgBaseMs, avgOutFps = avgBaseFps, out1Low = b1Low, out01Low = b01Low, outP99 = b99Ms, jitterMs = 0.0;
-            if (st.totalOutFrames >= 5 && !st.outDtMs.empty()) {
-                avgOutMs  = st.sumOutDtMs / (double)st.totalOutFrames;
-                avgOutFps = (avgOutMs > 0.01) ? (1000.0 / avgOutMs) : 0.0;
-                std::vector<float> oSorted = st.outDtMs;
-                std::sort(oSorted.begin(), oSorted.end());
-                outP99    = percentileSorted(oSorted, 0.99);
-                double o999 = percentileSorted(oSorted, 0.999);
-                out1Low   = (outP99 > 0.01) ? (1000.0 / outP99) : 0.0;
-                out01Low  = (o999 > 0.01)   ? (1000.0 / o999)   : 0.0;
-                jitterMs  = (st.jitterSamples > 0) ? (st.sumOutJitterMs / (double)st.jitterSamples) : 0.0;
+    static std::string buildManualReportText(
+        const GraphicsProfile& prof, const char* title, const char* reason,
+        const ModeStats scaleBuckets[SCALE_COUNT][BUCKET_COUNT])
+    {
+        int activeScales = 0;
+        int onlyScale = 0;
+        for (int s = 0; s < SCALE_COUNT; ++s) {
+            bool used = false;
+            for (int b = BUCKET_2X; b < BUCKET_COUNT; ++b) {
+                if (scaleBuckets[s][b].totalBaseFrames >= 5) { used = true; break; }
             }
-
-            double avgGpuPct = (st.gpuSamples > 0)  ? (st.sumGpuUtil / (double)st.gpuSamples) : 0.0;
-            double estGpuMs  = (avgGpuPct > 1.0)    ? (avgBaseMs * avgGpuPct * 0.01) : 0.0;
-            double avgCpuMs  = (st.cpuSamples > 0)  ? (st.sumCpuMs / (double)st.cpuSamples) : 0.0;
-            double avgMlfgMs = (st.mlfgSamples > 0) ? (st.sumMlfgGpuMs / (double)st.mlfgSamples) : 0.0;
-            double avgVrrMs  = (st.vrrSamples > 0)  ? (st.sumVrrWaitMs / (double)st.vrrSamples) : 0.0;
-
-            const char* limitStr = (st.gpuSamples > 0) ? "GPU" : "N/A";
-            if (avgVrrMs >= 1.5)                         limitStr = "VRR";
-            else if (avgGpuPct > 1.0 && avgGpuPct < 88.0) limitStr = "CPU";
-
-            snprintf(buf, sizeof(buf),
-                "  %-8s | %5.1fs | %6.1f / %6.1f  | %6.1f / %6.1f / %5.1f | %5.2fms | %4.2fms |  %5.2fms | %4.0f%% (%5.1fms) | %5.1fms | %6u  | %-4s\n",
-                bucketName(i), durSec, avgBaseFps, b1Low, avgOutFps, out1Low, out01Low,
-                outP99, jitterMs, avgMlfgMs, avgGpuPct, estGpuMs, avgCpuMs, st.peakVramMB, limitStr);
-            out += buf;
+            if (used) { activeScales++; onlyScale = s; }
+        }
+        std::string out = buildReportHeader(prof, title, reason);
+        appendReportRow(out, bucketName(BUCKET_FG_OFF), scaleBuckets[0][BUCKET_FG_OFF]);
+        if (activeScales <= 1) {
+            for (int b = BUCKET_2X; b < BUCKET_COUNT; ++b) {
+                appendReportRow(out, bucketName(b), scaleBuckets[onlyScale][b]);
+            }
+        } else {
+            char lbl[24];
+            for (int b = BUCKET_2X; b < BUCKET_COUNT; ++b) {
+                for (int s = 0; s < SCALE_COUNT; ++s) {
+                    appendReportRow(out, bucketScaleName(b, s, lbl), scaleBuckets[s][b]);
+                }
+            }
         }
         out += "========================================================================================================================================\n";
         return out;
@@ -1612,9 +1687,9 @@ private:
 
     static void writeManualBenchmarkFiles(
         const GraphicsProfile& snapProf, TeleLogFn logFn,
-        const ModeStats buckets[BUCKET_COUNT], const std::vector<CsvBenchRow>& rowsCopy)
+        const ModeStats scaleBuckets[SCALE_COUNT][BUCKET_COUNT], const std::vector<CsvBenchRow>& rowsCopy)
     {
-        std::string report = buildReportText(snapProf, "F7 MANUAL BENCHMARK", "user-F7", buckets);
+        std::string report = buildManualReportText(snapProf, "F7 MANUAL BENCHMARK", "user-F7", scaleBuckets);
         if (logFn) logFn("%s", report.c_str());
 
         SYSTEMTIME st{};
@@ -1642,12 +1717,12 @@ private:
             snapProf.displayW, snapProf.displayH, snapProf.renderW, snapProf.renderH);
 
         std::string csv(csvHdr);
-        csv += "elapsed_ms,mode,mult,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h\n";
-        csv.reserve(rowsCopy.size() * 96 + 256);
+        csv += "elapsed_ms,mode,mult,scale_pct,base_dt_ms,out_dt_ms,cpu_ms,gpu_est_ms,mlfg_gpu_ms,gpu_util_pct,vram_used_mb,vram_budget_mb,render_w,render_h,display_w,display_h\n";
+        csv.reserve(rowsCopy.size() * 100 + 256);
         char line[256];
         for (const auto& r : rowsCopy) {
-            snprintf(line, sizeof(line), "%.2f,%s,%d,%.3f,%.3f,%.2f,%.2f,%.3f,%.1f,%u,%u,%u,%u,%u,%u\n",
-                r.elapsedMs, bucketName(r.bucket), r.mult, r.baseDtMs, r.outDtMs,
+            snprintf(line, sizeof(line), "%.2f,%s,%d,%d,%.3f,%.3f,%.2f,%.2f,%.3f,%.1f,%u,%u,%u,%u,%u,%u\n",
+                r.elapsedMs, bucketName(r.bucket), r.mult, r.scalePct, r.baseDtMs, r.outDtMs,
                 r.cpuMs, r.gpuEstMs, r.mlfgGpuMs, r.gpuUtilPct,
                 r.vramUsedMB, r.vramBudgetMB, r.renderW, r.renderH, r.displayW, r.displayH);
             csv += line;
@@ -1670,7 +1745,7 @@ private:
             TelemetryEngine* engine = nullptr;
             GraphicsProfile  prof{};
             TeleLogFn        logFn = nullptr;
-            ModeStats        buckets[BUCKET_COUNT];
+            ModeStats        scaleBuckets[SCALE_COUNT][BUCKET_COUNT];
             std::vector<CsvBenchRow> rows;
         };
         BenchExportPayload* pl = new BenchExportPayload();
@@ -1679,9 +1754,11 @@ private:
             std::lock_guard<std::mutex> lk(mtx);
             pl->prof  = prof;
             pl->logFn = log;
-            for (int i = 0; i < BUCKET_COUNT; ++i) {
-                pl->buckets[i] = std::move(manualBuckets[i]);
-                manualBuckets[i].clear();
+            for (int s = 0; s < SCALE_COUNT; ++s) {
+                for (int i = 0; i < BUCKET_COUNT; ++i) {
+                    pl->scaleBuckets[s][i] = std::move(manualScaleBuckets[s][i]);
+                    manualScaleBuckets[s][i].clear();
+                }
             }
             pl->rows.swap(manualRows);
         }
@@ -1689,7 +1766,7 @@ private:
         auto worker = [](LPVOID rawArg) -> DWORD {
             BenchExportPayload* p = (BenchExportPayload*)rawArg;
             if (!p) return 1;
-            writeManualBenchmarkFiles(p->prof, p->logFn, p->buckets, p->rows);
+            writeManualBenchmarkFiles(p->prof, p->logFn, p->scaleBuckets, p->rows);
             if (p->engine) p->engine->benchExportInFlight.store(false, std::memory_order_release);
             delete p;
             return 0;
@@ -1698,7 +1775,7 @@ private:
         if (hTh) {
             CloseHandle(hTh);
         } else {
-            writeManualBenchmarkFiles(pl->prof, pl->logFn, pl->buckets, pl->rows);
+            writeManualBenchmarkFiles(pl->prof, pl->logFn, pl->scaleBuckets, pl->rows);
             benchExportInFlight.store(false, std::memory_order_release);
             delete pl;
         }

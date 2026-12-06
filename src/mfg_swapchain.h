@@ -101,6 +101,7 @@ struct EngineState {
     LogFn log = nullptr;
     std::string iniPath;
     std::atomic<bool> iniDirtyAtomic{false};
+    std::atomic<bool> iniSaveInFlight{false};
     bool              iniDirty = false;
     uint64_t          iniDirtyAtTick = 0;
     OverlaySettings   pendingIniCfg{};
@@ -1081,7 +1082,7 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.5-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.5-preview.3", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1236,11 +1237,52 @@ static void onSlowPathFgDispatched() {
     g_mfg.presentQueueFifo.push_back({false, 2, -1, 0});
 }
 
+static void writeIniFileSync(const std::string& iniPath, const OverlaySettings& cfg, int activeMult, int archGen) {
+    if (iniPath.empty()) return;
+    char buf[32];
+    if (cfg.selectedMode == MODE_DFG) {
+        WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", iniPath.c_str());
+    } else {
+        snprintf(buf, sizeof(buf), "%d", cfg.selectedMode);
+        WritePrivateProfileStringA("Settings", "FrameGenMode", buf, iniPath.c_str());
+    }
+    snprintf(buf, sizeof(buf), "%d", activeMult);
+    WritePrivateProfileStringA("Settings", "FrameGenMultiplier", buf, iniPath.c_str());
+    snprintf(buf, sizeof(buf), "%d", cfg.vrrMode);
+    WritePrivateProfileStringA("Settings", "AutoVrrCap", buf, iniPath.c_str());
+    snprintf(buf, sizeof(buf), "%d", cfg.vrrManualHz);
+    WritePrivateProfileStringA("Settings", "ManualVrrHz", buf, iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", iniPath.c_str());
+    snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
+    WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, iniPath.c_str());
+    WritePrivateProfileStringA("Settings", "OverlayTheme", overlayThemeIniName(cfg.overlayTheme), iniPath.c_str());
+    if (archGen == 2 || archGen == 28 || archGen == 29 || archGen == 30) {
+        int clampedI8 = std::clamp(cfg.rdna2Int8, 0, 3);
+        snprintf(buf, sizeof(buf), "%d", clampedI8);
+        WritePrivateProfileStringA("Settings", "RDNA2Int8", buf, iniPath.c_str());
+        int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
+        snprintf(buf, sizeof(buf), "%d", saveSc);
+        WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
+    } else if (archGen == 3) {
+        int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
+        snprintf(buf, sizeof(buf), "%d", saveSc);
+        WritePrivateProfileStringA("Settings", "NeuralScale", buf, iniPath.c_str());
+    }
+}
+
 static void flushPendingIniSave(bool force = false) {
     if (g_mfg.iniPath.empty()) return;
-    if (!force && !g_mfg.iniDirtyAtomic.load(std::memory_order_relaxed)) return;
+    if (!force) {
+        if (!g_mfg.iniDirtyAtomic.load(std::memory_order_relaxed)) return;
+        if (g_mfg.iniSaveInFlight.load(std::memory_order_acquire)) return;
+    } else {
+        for (int w = 0; w < 300 && g_mfg.iniSaveInFlight.load(std::memory_order_acquire); ++w) {
+            Sleep(1);
+        }
+    }
     OverlaySettings cfg{};
     int activeMult = 2;
+    std::string pathCopy;
     {
         std::lock_guard<std::mutex> ilk(g_mfg.iniSaveMtx);
         if (!g_mfg.iniDirty) {
@@ -1250,38 +1292,48 @@ static void flushPendingIniSave(bool force = false) {
         if (!force && (GetTickCount64() - g_mfg.iniDirtyAtTick) < 350ULL) return;
         cfg = g_mfg.pendingIniCfg;
         activeMult = g_mfg.pendingIniMult;
+        pathCopy = g_mfg.iniPath;
         g_mfg.iniDirty = false;
         g_mfg.iniDirtyAtomic.store(false, std::memory_order_release);
     }
-    char buf[32];
-    if (cfg.selectedMode == MODE_DFG) {
-        WritePrivateProfileStringA("Settings", "FrameGenMode", "DFG", g_mfg.iniPath.c_str());
-    } else {
-        snprintf(buf, sizeof(buf), "%d", cfg.selectedMode);
-        WritePrivateProfileStringA("Settings", "FrameGenMode", buf, g_mfg.iniPath.c_str());
-    }
-    snprintf(buf, sizeof(buf), "%d", activeMult);
-    WritePrivateProfileStringA("Settings", "FrameGenMultiplier", buf, g_mfg.iniPath.c_str());
-    snprintf(buf, sizeof(buf), "%d", cfg.vrrMode);
-    WritePrivateProfileStringA("Settings", "AutoVrrCap", buf, g_mfg.iniPath.c_str());
-    snprintf(buf, sizeof(buf), "%d", cfg.vrrManualHz);
-    WritePrivateProfileStringA("Settings", "ManualVrrHz", buf, g_mfg.iniPath.c_str());
-    WritePrivateProfileStringA("Settings", "DfgAuto", cfg.dfgAuto ? "1" : "0", g_mfg.iniPath.c_str());
-    snprintf(buf, sizeof(buf), "%d", cfg.dfgTargetFps);
-    WritePrivateProfileStringA("Settings", "DfgTargetFps", buf, g_mfg.iniPath.c_str());
-    WritePrivateProfileStringA("Settings", "OverlayTheme", overlayThemeIniName(cfg.overlayTheme), g_mfg.iniPath.c_str());
     const int archGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
-    if (archGen == 2 || archGen == 28 || archGen == 29 || archGen == 30) {
-        int clampedI8 = std::clamp(cfg.rdna2Int8, 0, 3);
-        snprintf(buf, sizeof(buf), "%d", clampedI8);
-        WritePrivateProfileStringA("Settings", "RDNA2Int8", buf, g_mfg.iniPath.c_str());
-        int saveSc = (clampedI8 == 3 && (cfg.neuralScale == 50 || cfg.neuralScale == 75)) ? cfg.neuralScale : 0;
-        snprintf(buf, sizeof(buf), "%d", saveSc);
-        WritePrivateProfileStringA("Settings", "NeuralScale", buf, g_mfg.iniPath.c_str());
-    } else if (archGen == 3) {
-        int saveSc = (cfg.neuralScale == 50 || cfg.neuralScale == 75) ? cfg.neuralScale : 100;
-        snprintf(buf, sizeof(buf), "%d", saveSc);
-        WritePrivateProfileStringA("Settings", "NeuralScale", buf, g_mfg.iniPath.c_str());
+    if (force) {
+        writeIniFileSync(pathCopy, cfg, activeMult, archGen);
+        return;
+    }
+    bool expected = false;
+    if (!g_mfg.iniSaveInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        // Another writer just started; re-mark dirty so it retries on next tick
+        std::lock_guard<std::mutex> ilk(g_mfg.iniSaveMtx);
+        if (!g_mfg.iniDirty) {
+            g_mfg.pendingIniCfg = cfg;
+            g_mfg.pendingIniMult = activeMult;
+            g_mfg.iniDirty = true;
+            g_mfg.iniDirtyAtomic.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    struct IniSavePayload {
+        std::string     iniPath;
+        OverlaySettings cfg;
+        int             activeMult;
+        int             archGen;
+    };
+    IniSavePayload* pl = new IniSavePayload{std::move(pathCopy), cfg, activeMult, archGen};
+    auto worker = [](LPVOID raw) -> DWORD {
+        IniSavePayload* p = (IniSavePayload*)raw;
+        writeIniFileSync(p->iniPath, p->cfg, p->activeMult, p->archGen);
+        delete p;
+        g_mfg.iniSaveInFlight.store(false, std::memory_order_release);
+        return 0;
+    };
+    HANDLE h = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        writeIniFileSync(pl->iniPath, pl->cfg, pl->activeMult, pl->archGen);
+        delete pl;
+        g_mfg.iniSaveInFlight.store(false, std::memory_order_release);
     }
 }
 

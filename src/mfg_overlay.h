@@ -1129,6 +1129,8 @@ public:
 
         // Modern TrueType + Analytical-SDF path (Themes 1..4: Fluent, Tactical, Minimal, Compact)
         bool uploadUiTex = false;
+        UINT uploadDirtyY0 = 0u, uploadDirtyY1 = 0u;
+        UINT uploadHdrY0 = 0u, uploadHdrY1 = 0u;
         if (themeIdx != THEME_CLASSIC) {
             const char* modernModeTag = isRdna2
                 ? ((liveScaleOpt == 0u) ? "Balanced"
@@ -1189,15 +1191,17 @@ public:
             const uint64_t ctrlHash = computeModernCtrlHash(mp);
             const uint64_t fullHash = computeModernUiHash(mp, ctrlHash);
             const bool ctrlChanged = (!m_uiValid || ctrlHash != m_lastUiCtrlHash);
-            const bool statDue     = (fullHash != m_lastUiHash) && ((nowTick - m_lastUiUploadTick) >= 125ULL);
+            const bool statDue     = (fullHash != m_lastUiHash) && ((nowTick - m_lastUiUploadTick) >= 250ULL);
             if (ctrlChanged || statDue) {
-                m_modernCanvas.render(mp, m_cachedModernW, m_cachedModernH, m_hitMap);
+                m_modernCanvas.render(mp, m_cachedModernW, m_cachedModernH, m_hitMap,
+                                      !ctrlChanged, uploadDirtyY0, uploadDirtyY1,
+                                      &uploadHdrY0, &uploadHdrY1);
                 m_hasModernHitMap = !compact;
                 m_lastUiCtrlHash = ctrlHash;
                 m_lastUiHash = fullHash;
                 m_lastUiUploadTick = nowTick;
                 m_uiValid = true;
-                uploadUiTex = true;
+                uploadUiTex = (uploadDirtyY1 > uploadDirtyY0) || (uploadHdrY1 > uploadHdrY0);
             }
             pw = std::min<UINT>(m_cachedModernW, OVERLAY_MAX_W);
             ph = std::min<UINT>(m_cachedModernH, OVERLAY_MAX_H);
@@ -1419,32 +1423,49 @@ public:
         const UINT cbOffset = cbSlot * CB_STRIDE;
         memcpy(m_cbMapped + cbOffset, &cb, sizeof(cb));
 
-        // 0. If Modern TrueType canvas changed on CPU, upload RGBA8 patch into m_uiTex via 4-slot upload ring
+        // 0. If Modern TrueType canvas changed on CPU, upload ONLY the dirty band(s) into m_uiTex
         if (uploadUiTex && m_uiTex && m_uiUpload && m_uiMapped && m_modernCanvas.rgbaData()) {
-            const UINT slot = (m_uiRingIdx++) % UI_RING_SLOTS;
-            const UINT64 slotOff = (UINT64)slot * m_uiSlotStride;
-            const uint8_t* srcRgba = m_modernCanvas.rgbaData();
-            const UINT rowBytes = pw * 4u;
-            uint8_t* dstPtr = m_uiMapped + slotOff;
-            for (UINT y = 0; y < ph; y++) {
-                memcpy(dstPtr + (size_t)y * (size_t)m_uiFp.Footprint.RowPitch, srcRgba + (size_t)y * (size_t)rowBytes, rowBytes);
+            const UINT dy0 = std::min<UINT>(uploadDirtyY0, ph);
+            const UINT dy1 = std::min<UINT>(uploadDirtyY1, ph);
+            const UINT hy0 = std::min<UINT>(uploadHdrY0, ph);
+            const UINT hy1 = std::min<UINT>(uploadHdrY1, ph);
+            if (dy1 > dy0 || hy1 > hy0) {
+                const UINT slot = (m_uiRingIdx++) % UI_RING_SLOTS;
+                const UINT64 slotOff = (UINT64)slot * m_uiSlotStride;
+                const uint8_t* srcRgba = m_modernCanvas.rgbaData();
+                const UINT rowBytes = pw * 4u;
+                uint8_t* dstPtr = m_uiMapped + slotOff;
+                for (UINT y = dy0; y < dy1; y++) {
+                    memcpy(dstPtr + (size_t)y * (size_t)m_uiFp.Footprint.RowPitch,
+                           srcRgba + (size_t)y * (size_t)rowBytes, rowBytes);
+                }
+                for (UINT y = hy0; y < hy1; y++) {
+                    memcpy(dstPtr + (size_t)y * (size_t)m_uiFp.Footprint.RowPitch,
+                           srcRgba + (size_t)y * (size_t)rowBytes, rowBytes);
+                }
+                D3D12_RESOURCE_BARRIER ub0{};
+                ub0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                ub0.Transition = {m_uiTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+                cl->ResourceBarrier(1, &ub0);
+
+                D3D12_TEXTURE_COPY_LOCATION uiDst{}; uiDst.pResource = m_uiTex; uiDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                D3D12_TEXTURE_COPY_LOCATION uiSrc{}; uiSrc.pResource = m_uiUpload; uiSrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                uiSrc.PlacedFootprint = m_uiFp;
+                uiSrc.PlacedFootprint.Offset = slotOff;
+                if (dy1 > dy0) {
+                    D3D12_BOX uiBox = {0, dy0, 0, pw, dy1, 1};
+                    cl->CopyTextureRegion(&uiDst, 0, dy0, 0, &uiSrc, &uiBox);
+                }
+                if (hy1 > hy0) {
+                    D3D12_BOX hdrBox = {0, hy0, 0, pw, hy1, 1};
+                    cl->CopyTextureRegion(&uiDst, 0, hy0, 0, &uiSrc, &hdrBox);
+                }
+
+                D3D12_RESOURCE_BARRIER ub1{};
+                ub1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                ub1.Transition = {m_uiTex, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                cl->ResourceBarrier(1, &ub1);
             }
-            D3D12_RESOURCE_BARRIER ub0{};
-            ub0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            ub0.Transition = {m_uiTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
-            cl->ResourceBarrier(1, &ub0);
-
-            D3D12_TEXTURE_COPY_LOCATION uiDst{}; uiDst.pResource = m_uiTex; uiDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            D3D12_TEXTURE_COPY_LOCATION uiSrc{}; uiSrc.pResource = m_uiUpload; uiSrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            uiSrc.PlacedFootprint = m_uiFp;
-            uiSrc.PlacedFootprint.Offset = slotOff;
-            D3D12_BOX uiBox = {0, 0, 0, pw, ph, 1};
-            cl->CopyTextureRegion(&uiDst, 0, 0, 0, &uiSrc, &uiBox);
-
-            D3D12_RESOURCE_BARRIER ub1{};
-            ub1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            ub1.Transition = {m_uiTex, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-            cl->ResourceBarrier(1, &ub1);
         }
 
         // 1. Copy region from backBuffer (PRESENT -> COPY_SOURCE) into m_patchTex
