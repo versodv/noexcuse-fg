@@ -136,6 +136,7 @@ struct EngineState {
         ID3D12PipelineState* psoT25 = nullptr;      // t = 1/4  (4x fallback)
         ID3D12PipelineState* psoT33 = nullptr;      // t = 1/3  (3x, 6x fallback)
         ID3D12PipelineState* psoT40 = nullptr;      // t = 2/5  (5x fallback)
+        ID3D12PipelineState* psoT50Custom = nullptr;// t = 1/2  (2x HUD-lock + anti-ghost when HUDLess=NO)
         ID3D12PipelineState* psoT60 = nullptr;      // t = 3/5  (5x fallback)
         ID3D12PipelineState* psoT67 = nullptr;      // t = 2/3  (3x, 6x fallback)
         ID3D12PipelineState* psoT75 = nullptr;      // t = 3/4  (4x fallback)
@@ -1089,7 +1090,7 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.5-preview.4", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.5", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1558,6 +1559,7 @@ static void releasePass190Set(EngineState::Pass190Set& s) {
     if (s.psoT25) { s.psoT25->Release(); s.psoT25 = nullptr; }
     if (s.psoT33) { s.psoT33->Release(); s.psoT33 = nullptr; }
     if (s.psoT40) { s.psoT40->Release(); s.psoT40 = nullptr; }
+    if (s.psoT50Custom) { s.psoT50Custom->Release(); s.psoT50Custom = nullptr; }
     if (s.psoT60) { s.psoT60->Release(); s.psoT60 = nullptr; }
     if (s.psoT67) { s.psoT67->Release(); s.psoT67 = nullptr; }
     if (s.psoT75) { s.psoT75->Release(); s.psoT75 = nullptr; }
@@ -2035,6 +2037,7 @@ static void onPass190Created(
         dst.psoT25 = clone(k_mfg_pass190_t25, sizeof(k_mfg_pass190_t25), "t25");
         dst.psoT33 = clone(k_mfg_pass190_t33, sizeof(k_mfg_pass190_t33), "t33");
         dst.psoT40 = clone(k_mfg_pass190_t40, sizeof(k_mfg_pass190_t40), "t40");
+        dst.psoT50Custom = clone(k_mfg_pass190_t50, sizeof(k_mfg_pass190_t50), "t50");
         dst.psoT60 = clone(k_mfg_pass190_t60, sizeof(k_mfg_pass190_t60), "t60");
         dst.psoT67 = clone(k_mfg_pass190_t67, sizeof(k_mfg_pass190_t67), "t67");
         dst.psoT75 = clone(k_mfg_pass190_t75, sizeof(k_mfg_pass190_t75), "t75");
@@ -2044,7 +2047,8 @@ static void onPass190Created(
             registerMlfgPassPso(190, stockPso);
             registerMlfgPassPso(190, dst.psoT17); registerMlfgPassPso(190, dst.psoT20);
             registerMlfgPassPso(190, dst.psoT25); registerMlfgPassPso(190, dst.psoT33);
-            registerMlfgPassPso(190, dst.psoT40); registerMlfgPassPso(190, dst.psoT60);
+            registerMlfgPassPso(190, dst.psoT40); registerMlfgPassPso(190, dst.psoT50Custom);
+            registerMlfgPassPso(190, dst.psoT60);
             registerMlfgPassPso(190, dst.psoT67); registerMlfgPassPso(190, dst.psoT75);
             registerMlfgPassPso(190, dst.psoT80); registerMlfgPassPso(190, dst.psoT83);
         }
@@ -2985,7 +2989,12 @@ static const char kDiagInspHlsl[] =
     "      if (a >= 0.999f) hiCnt++;\n"
     "      int2 fp = int2((fW * gx) / 6u, (fH * gy) / 6u);\n"
     "      float2 fv = t3_f0.Load(int3(fp, 0)).xy;\n"
-    "      maxF = max(maxF, length(fv));\n"
+    "      uint sW, sH; t5_s0.GetDimensions(sW, sH);\n"
+    "      int2 sp = int2((sW * gx) / 6u, (sH * gy) / 6u);\n"
+    "      uint2 rs = t5_s0.Load(int3(sp, 0));\n"
+    "      float2 sv = (rs.x != 2080340991u && rs.y >= 1u) ? float2(f16tof32(rs.x & 0xFFFFu), f16tof32(rs.x >> 16u)) : float2(0.0f, 0.0f);\n"
+    "      if (!isfinite(sv.x) || !isfinite(sv.y) || abs(sv.x) > 4.0f || abs(sv.y) > 4.0f) sv = float2(0.0f, 0.0f);\n"
+    "      maxF = max(maxF, max(length(fv), length(sv)));\n"
     "    }\n"
     "  }\n"
     "  Out.Store4(0,  uint4(renderSize.x, renderSize.y, displaySize.x, displaySize.y));\n"
@@ -3015,7 +3024,8 @@ static bool runDiagPass190Inspector(
     if ((!g_mfg.pacingDiagEnabled && !wantGuard) || g_mfg.diagInspFailed || !dev || !cl) return false;
     const uint64_t seq = ++g_mfg.diagInspSeq;
     const bool hitDiag  = g_mfg.pacingDiagEnabled && (seq == 15ULL || (seq % 120ULL) == 0ULL);
-    const bool hitGuard = wantGuard && (seq == 30ULL || (seq > 30ULL && (seq % 90ULL) == 0ULL && seq <= 18000ULL));
+    const bool hitGuard = wantGuard && ((seq >= 6ULL && seq <= 38ULL && ((seq - 6ULL) % 8ULL) == 0ULL) ||
+                                        (seq > 38ULL && (seq % 90ULL) == 0ULL && seq <= 18000ULL));
     if (!hitDiag && !hitGuard) return false;
 
     if (g_mfg.diagInspPending && g_mfg.diagInspRb) {
@@ -3041,7 +3051,7 @@ static bool runDiagPass190Inspector(
                         g_mfg.hudlessGuardBlackStreak = 0;
                         g_mfg.hudlessGuardStatus.store(1, std::memory_order_release); // OK
                     }
-                } else if (uiLit >= 10u && hiCnt >= 20u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.008f) {
+                } else if (uiLit >= 10u && hiCnt >= 20u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.0008f) {
                     // Exact 0.0000 across all 25 grid points (rgb1Any==0) while presentColor is brightly lit (>=10/25)
                     // and hudAlpha>=0.999 across >=20/25 points during active non-reset motion -> broken all-black HUDLess!
                     g_mfg.hudlessGuardOkStreak = 0;
@@ -3364,30 +3374,38 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         const EngineState::Pass190Set* ps = nullptr;
         if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
-        if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult <= 2 &&
-            (g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                         !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) &&
-            cp && cp->fgDevice && cp->multiDescInc > 0 &&
-            g_mfg.curAmdRootSig && g_mfg.curAmdRootTbl[1] >= g_mfg.curAmdHeapGpu && g_mfg.curAmdCbv[2] != 0)
-        {
-            // 2X mode Auto-HUDLess Guard: execute AMD's stock 2X pass190 untouched, then inspect t1..t7 directly
-            // from AMD's active descriptor heap (once every 90 frames until HUDLess is verified OK or FALLBACK!).
-            dispFn(cl, gx, gy, gz);
-            auto psoFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)     : g_mfg.origSetPSO.load(std::memory_order_relaxed);
-            auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
-            auto setRootTblFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootTbl.load(std::memory_order_acquire) : g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
-            auto cbvFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetCBV.load(std::memory_order_acquire)     : g_mfg.origSetCBV.load(std::memory_order_relaxed);
-            if (runDiagPass190Inspector(cp->fgDevice, cl, {g_mfg.curAmdRootTbl[1] + 1ULL * cp->multiDescInc}, g_mfg.curAmdCbv[2],
-                                        setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn)) {
-                ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
-                    ? cp->hotSwap.psoPass190Scaled : ps->psoStock190;
-                setRootSigFn(cl, g_mfg.curAmdRootSig);
+        if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult <= 2) {
+            const bool noHudlessNow = !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
+                                      g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+            auto psoFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
+                                          : g_mfg.origSetPSO.load(std::memory_order_relaxed);
+            ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
+                ? cp->hotSwap.psoPass190Scaled
+                : ((noHudlessNow && ps->psoT50Custom) ? ps->psoT50Custom : ps->psoStock190);
+            if (psoT50 && psoT50 != g_mfg.curClPso) {
                 psoFn(cl, psoT50);
-                setRootTblFn(cl, 0, {g_mfg.curAmdRootTbl[0]});
-                setRootTblFn(cl, 1, {g_mfg.curAmdRootTbl[1]});
-                cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
-                cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
             }
+            if ((g_mfg.pacingDiagEnabled || (!g_mfg.hudlessGuardChecked && g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
+                                             !g_mfg.autoDisableHudless.load(std::memory_order_relaxed))) &&
+                cp && cp->fgDevice && cp->multiDescInc > 0 &&
+                g_mfg.curAmdRootSig && g_mfg.curAmdRootTbl[1] >= g_mfg.curAmdHeapGpu && g_mfg.curAmdCbv[2] != 0)
+            {
+                dispFn(cl, gx, gy, gz);
+                auto setRootSigFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootSig.load(std::memory_order_acquire) : g_mfg.origSetRootSig.load(std::memory_order_relaxed);
+                auto setRootTblFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetRootTbl.load(std::memory_order_acquire) : g_mfg.origSetRootTbl.load(std::memory_order_relaxed);
+                auto cbvFn        = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetCBV.load(std::memory_order_acquire)     : g_mfg.origSetCBV.load(std::memory_order_relaxed);
+                if (runDiagPass190Inspector(cp->fgDevice, cl, {g_mfg.curAmdRootTbl[1] + 1ULL * cp->multiDescInc}, g_mfg.curAmdCbv[2],
+                                            setRootSigFn, psoFn, setRootTblFn, cbvFn, dispFn)) {
+                    setRootSigFn(cl, g_mfg.curAmdRootSig);
+                    psoFn(cl, psoT50);
+                    setRootTblFn(cl, 0, {g_mfg.curAmdRootTbl[0]});
+                    setRootTblFn(cl, 1, {g_mfg.curAmdRootTbl[1]});
+                    cbvFn(cl, 2, g_mfg.curAmdCbv[2]);
+                    cbvFn(cl, 3, g_mfg.curAmdCbv[3]);
+                }
+                return;
+            }
+            dispFn(cl, gx, gy, gz);
             return;
         }
         if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult >= 3) {
@@ -4424,30 +4442,33 @@ static HRESULT handleRealPresent(
             void* al2Ext = resolveAmdAntiLag2Ext(sc);
             for (int e = 0; e < ent.extraCnt; ++e) {
                 if (!canContinue() || !g_mfg.extraRing[ent.ringSlot][e]) break;
-                hybridWaitUntil(tG0.QuadPart + (int64_t)(e + 1) * subTicks, subDtMs);
-                if (!canContinue()) break;
+                // Pre-stage GPU sub-frame blit IMMEDIATELY after previous Present() rotates FLIP_DISCARD backbuffer,
+                // BEFORE CPU pacing sleep! Gives G1..G4 a full subDtMs (4-6 ms) GPU head start ahead of RT DispatchRays!
                 UINT idxE = sc4->GetCurrentBackBufferIndex();
                 ID3D12Resource* bbE = nullptr;
-                if (SUCCEEDED(sc4->GetBuffer(idxE, IID_PPV_ARGS(&bbE))) && bbE) {
-                    submitSubFrameBlitAsync(bbE, g_mfg.extraRing[ent.ringSlot][e], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
-                    if (g_mfg.pacingDiagEnabled && e == 0 && g_mfg.diagPixPhase == 2) {
-                        if (diagCaptureCenterPatch(bbE, 2)) {
-                            g_mfg.diagPixHaveG1 = true;
-                        }
+                if (FAILED(sc4->GetBuffer(idxE, IID_PPV_ARGS(&bbE))) || !bbE) break;
+                submitSubFrameBlitAsync(bbE, g_mfg.extraRing[ent.ringSlot][e], D3D12_RESOURCE_STATE_COMMON, needOverlay, true);
+                if (g_mfg.pacingDiagEnabled && e == 0 && g_mfg.diagPixPhase == 2) {
+                    if (diagCaptureCenterPatch(bbE, 2)) {
+                        g_mfg.diagPixHaveG1 = true;
                     }
-                    bbE->Release();
-                    if (al2Ext) markAmdAntiLag2Ext(al2Ext, true); // INTERPOLATED (0x0C) ONLY — AMD handles single REAL (0x04) on R_n!
-                    if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
-                    QueryPerformanceCounter(&c0);
-                    hr = presentSubFrame(subFlags);
-                    QueryPerformanceCounter(&c1);
-                    double callMs = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
-                    if (e + 1 == ent.extraCnt) {
-                        g_mfg.lastGenLastPresentQpc = c0.QuadPart;
-                        origLMs = callMs;
-                    } else if (callMs > origMidMaxMs) {
-                        origMidMaxMs = callMs;
-                    }
+                }
+                bbE->Release();
+
+                hybridWaitUntil(tG0.QuadPart + (int64_t)(e + 1) * subTicks, subDtMs);
+                if (!canContinue()) break;
+
+                if (al2Ext) markAmdAntiLag2Ext(al2Ext, true); // INTERPOLATED (0x0C) ONLY — AMD handles single REAL (0x04) on R_n!
+                if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
+                QueryPerformanceCounter(&c0);
+                hr = presentSubFrame(subFlags);
+                QueryPerformanceCounter(&c1);
+                double callMs = 1000.0 * double(c1.QuadPart - c0.QuadPart) / double(g_mfg.qpcFreq.QuadPart);
+                if (e + 1 == ent.extraCnt) {
+                    g_mfg.lastGenLastPresentQpc = c0.QuadPart;
+                    origLMs = callMs;
+                } else if (callMs > origMidMaxMs) {
+                    origMidMaxMs = callMs;
                 }
             }
 
@@ -5298,7 +5319,10 @@ static uint32_t dispatchFrameGenMfg(
         const bool wantGuard = !g_mfg.hudlessGuardChecked &&
                                g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
-        if (wantMfg || wantScale || wantPsoOv || wantGuard) {
+        const bool wantNoHudless2x = (mult <= 2) &&
+                                     (!g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
+                                      g_mfg.autoDisableHudless.load(std::memory_order_acquire));
+        if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x) {
             effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
             if (wantMfg && slot >= 0 && hudFixWanted() && ensureHudRawTextures(fgDev)) {
