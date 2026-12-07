@@ -250,6 +250,7 @@ struct EngineState {
     std::atomic<bool>   tearingOverrideBlocked{false};
     bool                highPrioPresentQueue = true;
     std::atomic<bool>   tearFreeMailbox{false};
+    std::atomic<bool>   gameRequestedVsync{false};
 
     // 48-slot non-stalling CommandAllocator ring on presentQueue
     ID3D12CommandAllocator*    cmdAlloc[CMD_RING_SLOTS] = {};
@@ -259,6 +260,13 @@ struct EngineState {
     ID3D12Fence*               fence = nullptr;
     HANDLE                     fenceEv = nullptr;
     UINT64                     fenceVal = 0;
+    // Lightweight dedicated GPU completion fence for closed-loop G0/G1 phase alignment (zero extra threads!)
+    ID3D12Fence*               paceFence = nullptr;
+    HANDLE                     paceFenceG0Evt = nullptr;
+    HANDLE                     paceFenceG1Evt = nullptr;
+    UINT64                     paceFenceSeq = 0;
+    std::atomic<float>         emaG0GpuLagMs{0.0f};
+    std::atomic<float>         emaG1GpuLagMs{0.0f};
 
     // Timing state: baseDtMs is measured STRICTLY on Game Thread (ffxSC->Present), never polluted by Present sleeps!
     LARGE_INTEGER qpcFreq{};
@@ -335,6 +343,7 @@ struct EngineState {
     int               pacerRingCount = 0;
     int               pacerLastMult = 0;
     int64_t           pacerLastBaseT = 0;
+    int64_t           pacerLastNetPhaseShiftT = 0;
     int               pacerDecayStreak = 0;
     std::atomic<uint64_t> ratchetUnwindCount{0};
     std::atomic<uint64_t> pacerHookHits{0};
@@ -501,15 +510,24 @@ struct EngineState {
     bool                 diagInspFailed = false;
     bool                 diagInspPending = false;
     uint64_t             diagInspSeq = 0;
+    uint64_t             diagInspLastDispatchSeq = 0;
+    std::atomic<uint64_t> lastFgConfigureTick{0};
 
     // Automatic broken/black HUDLess watchdog with hysteresis & exact-zero dark-scene protection
     // hudlessGuardStatus: 0=OFF, 1=OK (verified non-black), 2=FALLBACK (switched to presentColor), 3=CHECK, 4=FIX (presentCb HUD-Fix)
     std::atomic<bool>    hudlessCurrentlyAttached{false};
+    std::atomic<bool>    rawHudlessAttached{false};
     std::atomic<bool>    autoDisableHudless{false};
+    std::atomic<int>     disableHudlessCfg{0}; // 0=auto, 1=force disable, 2=force keep
     std::atomic<int>     hudlessGuardStatus{0};
     bool                 hudlessGuardChecked = false;
     int                  hudlessGuardBlackStreak = 0;
     int                  hudlessGuardOkStreak = 0;
+    bool                 hudlessGuardHavePrevFlow = false;
+    float                hudlessGuardPrevMaxF = -1.0f;
+    float                hudlessGuardPrevF0x = 0.0f;
+    int                  hudlessGuardTrips = 0;
+    uint64_t             hudlessGuardTripTick = 0;
 
     // Cross-engine state tracking: explicit FFX transfer function (0=SDR, 1=PQ, 2=scRGB, -1=unknown)
     // and actual DXGI SwapChain buffer count after fallback-aware creation/resize.
@@ -518,6 +536,11 @@ struct EngineState {
 };
 
 static EngineState g_mfg;
+
+static void upgradePacerReset(int level) {
+    int cur = g_mfg.requestPacerReset.load(std::memory_order_acquire);
+    while (cur < level && !g_mfg.requestPacerReset.compare_exchange_weak(cur, level, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
 
 static int queryMonitorRefreshHz(HWND hwnd) {
     DEVMODEW dm{};
@@ -769,7 +792,10 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerRingIdx = 0;
         g_mfg.pacerRingCount = 0;
         g_mfg.pacerLastBaseT = 0;
+        g_mfg.pacerLastNetPhaseShiftT = 0;
         g_mfg.pacerDecayStreak = 0;
+        g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
+        g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
         *outDelay0 = 0;
         *outDelay1 = 0;
         g_mfg.amdBaseTicks.store(0, std::memory_order_release);
@@ -779,10 +805,12 @@ static uint32_t handleAmdPacerHookImpl(
         return 1; // Trampoline zeroes cached esi (ringIdx) & edi (halfDelta)!
     }
 
-    // Lock-step exact per-frame multiplier from FIFO
+    // Lock-step exact per-frame multiplier from FIFO + live FIFO depth for GPU-phase headroom check
     int mult = g_mfg.multiplier.load(std::memory_order_acquire);
+    size_t pacerFifoSize = 0;
     {
         std::lock_guard<std::mutex> qlk(g_mfg.queueMtx);
+        pacerFifoSize = g_mfg.presentQueueFifo.size();
         for (const auto& e : g_mfg.presentQueueFifo) {
             if (e.isGenerated && e.mult >= 2 && e.mult <= 6) {
                 mult = e.mult;
@@ -805,8 +833,11 @@ static uint32_t handleAmdPacerHookImpl(
         g_mfg.pacerRingCount = 0;
         g_mfg.pacerPrevQpc = 0;
         g_mfg.pacerLastBaseT = 0;
+        g_mfg.pacerLastNetPhaseShiftT = 0;
         g_mfg.pacerDecayStreak = 0;
         g_mfg.pacerLastMult = mult;
+        g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
+        g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
         if (req == 1 && halfDelta > slowHalfThresh) {
             if (pRingAndCnt) {
                 pRingAndCnt[0] = 0;
@@ -821,11 +852,16 @@ static uint32_t handleAmdPacerHookImpl(
     // (Disassembly at 0xD0F1..0xD113 proves AMD's %rdi = avg*0.5 - stddev*kVar - safetyOffset,
     //  which shrinks by 40-65% on RDNA 2 under frametime variance and crushed subDt to 0.00-0.15 ms!)
     int64_t trueBaseT = 0;
+    const int64_t prevNetPhaseShiftT = g_mfg.pacerLastNetPhaseShiftT;
+    g_mfg.pacerLastNetPhaseShiftT = 0;
     if (g_mfg.qpcFreq.QuadPart > 0) {
         LARGE_INTEGER pNow{};
         QueryPerformanceCounter(&pNow);
-        const int64_t dtP = (g_mfg.pacerPrevQpc > 0) ? (pNow.QuadPart - g_mfg.pacerPrevQpc) : 0;
+        const int64_t rawDtP = (g_mfg.pacerPrevQpc > 0) ? (pNow.QuadPart - g_mfg.pacerPrevQpc) : 0;
         g_mfg.pacerPrevQpc = pNow.QuadPart;
+        // Strip our own intentional GPU-phase shift overshoot so baseT NEVER ratchets upward!
+        const int64_t dtP = (prevNetPhaseShiftT > 0 && rawDtP > loTicks + prevNetPhaseShiftT)
+            ? (rawDtP - prevNetPhaseShiftT) : rawDtP;
         if (dtP >= loTicks && dtP <= hiTicks) {
             int64_t sampleT = dtP;
             const bool aboveVrr = (!vrrCapped) || (g_mfg.pacerLastBaseT > vrrFloorTicks + (int64_t)(0.5 * qpcMs));
@@ -837,8 +873,9 @@ static uint32_t handleAmdPacerHookImpl(
             // Never fire on steady CPU/GPU-limited frames where origProxyNow < 6 ms (effBaseT = 99.0% would
             // otherwise cause false -6..-10% sawtooth unwinds every few frames, e.g. 282x in Cyberpunk 2077!).
             if (aboveVrr && g_mfg.pacerLastBaseT > loTicks) {
+                const bool al2Active     = (g_mfg.antiLag2TagCount.load(std::memory_order_relaxed) > 0);
                 const bool fastSpeedup   = (dtP < (g_mfg.pacerLastBaseT * 955LL) / 1000LL);
-                const bool proxyBlocked  = (origProxyNow >= 6.0f);
+                const bool proxyBlocked  = (origProxyNow >= 6.0f) && (!al2Active || origProxyNow >= 14.0f);
                 const bool ratchetLocked = proxyBlocked &&
                     (!haveGpuNow || gpuPctNow < 86.0f) &&
                     (dtP <= (g_mfg.pacerLastBaseT * 1008LL) / 1000LL);
@@ -903,9 +940,34 @@ static uint32_t handleAmdPacerHookImpl(
         //   - At VRR ceiling: 99.2% leaves ~0.14 ms margin so R_n always frees proxy buffer before next VRR tick.
         //   - Above VRR ceiling / VRR OFF / 360Hz GPU-bound: 99.0% minimizes systematic dtR2G0 undershoot on 5x/6x
         //     while keeping pipeline full (fifo=2) and preventing upward ratchet.
+        //   - GPU-Phase Alignment (3x..6x): On Async=OFF titles (e.g. Ghost of Tsushima), 99.2%/99.0% forward drift
+        //     can pin Presenter right against proxySC->Present() wake-up while GPU is still 2-4 ms behind finishing
+        //     Render+MLFG, causing G0 to stall on m_interpolationFence (gpuDt=6.8ms) and G1 to clump onto G0 (1.1ms)!
+        //     When G0 GPU lag exceeds baseline G1 lag AND origProxyPresent is non-blocking (<2.5ms), gently nudge
+        //     Presenter phase later (uniformly across all N sub-frames) so G0 lands right on GPU completion (~0.7ms)
+        //     and every sub-frame scans out evenly!
         const bool atVrrCeiling = vrrCapped && (baseT <= vrrFloorTicks + (int64_t)(0.5 * qpcMs));
         const int64_t effBaseT  = atVrrCeiling ? ((baseT * 992LL) / 1000LL) : ((baseT * 990LL) / 1000LL);
-        const int64_t stepT     = std::max<int64_t>(1, effBaseT / (int64_t)mult);
+        int64_t phaseAddT = 0;
+        if (mult >= 3 && qpcMs > 0.0) {
+            // Check true Presenter FIFO headroom (<= 2 entries = <= 1 base frame queued) rather than origProxyMs alone,
+            // because native Radeon Anti-Lag 2 inserts its own pacing wait inside origProxyPresent (3-15 ms)!
+            const float origProxyCur = g_mfg.atomicOrigProxyMs.load(std::memory_order_relaxed);
+            const bool hasPhaseRoom = (pacerFifoSize <= 2u) || (origProxyCur < 2.5f);
+            if (hasPhaseRoom) {
+                const double g0Lag = (double)g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed);
+                const double g1Lag = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
+                const double refLag = (mult >= 4 && g1Lag > 0.05) ? std::clamp(g1Lag, 0.30, 1.00) : 0.65;
+                const double excessLag = std::max(0.0, g0Lag - refLag);
+                if (excessLag > 0.35) {
+                    const double baseMsNow = (double)baseT / qpcMs;
+                    const double addMs = std::min(excessLag * 0.30, std::min(1.10, baseMsNow * 0.08));
+                    phaseAddT = (int64_t)(addMs * qpcMs);
+                }
+            }
+        }
+        const int64_t pacedBaseT = effBaseT + phaseAddT;
+        const int64_t stepT      = std::max<int64_t>(1, pacedBaseT / (int64_t)mult);
         int64_t compT = 0;
         if (!atVrrCeiling && mult >= 5) {
             const double mlfgMs = (double)g_mfg.tele.gpuTs.liveMlfgGpuMs.load(std::memory_order_relaxed);
@@ -917,9 +979,10 @@ static uint32_t handleAmdPacerHookImpl(
             }
         }
         const int64_t minD1T   = (int64_t)(mult - 1) * std::max<int64_t>(1, (int64_t)(1.0 * qpcMs));
-        const int64_t d1T      = std::max<int64_t>(minD1T, effBaseT - stepT - compT);
+        const int64_t d1T      = std::max<int64_t>(minD1T, pacedBaseT - stepT - compT);
+        g_mfg.pacerLastNetPhaseShiftT = std::max<int64_t>(0, (stepT + d1T) - baseT);
         const int64_t subStepT = std::max<int64_t>(1, d1T / (int64_t)(mult - 1));
-        g_mfg.amdBaseTicks.store(effBaseT, std::memory_order_release);
+        g_mfg.amdBaseTicks.store(pacedBaseT, std::memory_order_release);
         g_mfg.amdStepTicks.store(subStepT, std::memory_order_release);
         g_mfg.amdDelay1Ticks.store(d1T, std::memory_order_release);
         *outDelay0 = stepT;
@@ -1057,6 +1120,10 @@ static void* resolveAmdAntiLag2Ext(IDXGISwapChain* sc) {
     if (SUCCEEDED(hrPd) && sz >= 9 && data.enabled && data.pCtx) {
         g_mfg.al2NegCachedSc = nullptr;
         g_mfg.al2NegProbeTick = 0;
+        static std::atomic<bool> sTeleNotified{false};
+        if (!sTeleNotified.exchange(true, std::memory_order_relaxed)) {
+            g_mfg.tele.onAntiLag2Detected();
+        }
         return *(void* const*)data.pCtx;
     }
     g_mfg.al2NegCachedSc = sc;
@@ -1092,7 +1159,7 @@ static void markAmdAntiLag2Ext(void* pExt, bool isInterpolated) {
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.5.5.6", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.5.5.7", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false)
 {
     g_mfg.log = logFn;
@@ -1195,16 +1262,61 @@ static void setTeleBackendPath(const char* p, const char* fbReason = nullptr) {
 }
 static void onTeleDeviceBound(ID3D12Device* dev) { g_mfg.tele.bindAdapterFromDevice(dev); }
 static void onTeleFgCreate(uint32_t dW, uint32_t dH, uint32_t rW, uint32_t rH) { g_mfg.tele.onFgCreate(dW, dH, rW, rH); }
-static void onTeleFgConfigure(bool asyncW, bool hudless) {
+static void setDisableHudlessCfg(int mode) {
+    g_mfg.disableHudlessCfg.store(mode, std::memory_order_release);
+    if (mode == 2) {
+        g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+        g_mfg.hudlessGuardChecked = true;
+    }
+}
+static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false) {
+    g_mfg.lastFgConfigureTick.store(GetTickCount64(), std::memory_order_release);
+    bool prevRaw = g_mfg.rawHudlessAttached.exchange(rawHudless || hudless, std::memory_order_acq_rel);
+    if ((rawHudless || hudless) && !prevRaw && g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) == 0 &&
+        g_mfg.autoDisableHudless.load(std::memory_order_acquire))
+    {
+        // Self-heal when transitioning from a 2D menu/loading screen (hudless=NULL) into 3D gameplay (hudless!=NULL):
+        g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+        g_mfg.hudlessGuardChecked = false;
+        g_mfg.hudlessGuardBlackStreak = 0;
+        g_mfg.hudlessGuardOkStreak = 0;
+    }
     g_mfg.hudlessCurrentlyAttached.store(hudless, std::memory_order_release);
     int st = 0;
     if (g_mfg.autoDisableHudless.load(std::memory_order_acquire)) st = 2; // FALLBACK
     else if (hudless) st = g_mfg.hudlessGuardChecked ? 1 : 3;             // OK or CHECK
     else if (g_mfg.hasPresentCb.load(std::memory_order_relaxed) && g_mfg.hudFixEnabled) st = 4; // HUD-FIX
     g_mfg.hudlessGuardStatus.store(st, std::memory_order_release);
-    g_mfg.tele.onFgConfigure(asyncW, hudless);
+    if (g_mfg.fgConfiguredEnabled.load(std::memory_order_relaxed) || hudless) {
+        g_mfg.tele.onFgConfigure(asyncW, hudless);
+    }
 }
 static bool shouldAutoDisableHudless() { return g_mfg.autoDisableHudless.load(std::memory_order_acquire); }
+static void maybeTickHudlessSelfHeal(bool isResetFrame = false) {
+    if (!g_mfg.autoDisableHudless.load(std::memory_order_acquire) ||
+        !g_mfg.rawHudlessAttached.load(std::memory_order_acquire) ||
+        g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) != 0 ||
+        g_mfg.hudlessGuardTrips <= 0 || g_mfg.hudlessGuardTrips >= 3 ||
+        g_mfg.hudlessGuardTripTick == 0) {
+        return;
+    }
+    const uint64_t nowTick = GetTickCount64();
+    const uint64_t elapsed = (nowTick >= g_mfg.hudlessGuardTripTick) ? (nowTick - g_mfg.hudlessGuardTripTick) : 0ULL;
+    // After 1st trip (could be startup splash/loading screen), allow 1 timed re-probe at 12s OR on scene reset (>=1.5s).
+    // After 2nd confirmed broken exact-zero trip, never interrupt steady gameplay — only re-probe on an explicit scene reset (>=10s).
+    const bool allowTimed = (g_mfg.hudlessGuardTrips == 1) && (elapsed >= 12000ULL);
+    const bool allowReset = isResetFrame && (elapsed >= ((g_mfg.hudlessGuardTrips == 1) ? 1500ULL : 10000ULL));
+    if (allowTimed || allowReset) {
+        g_mfg.hudlessGuardTripTick = nowTick;
+        g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+        g_mfg.hudlessGuardChecked = false;
+        g_mfg.hudlessGuardBlackStreak = 0;
+        g_mfg.hudlessGuardOkStreak = 0;
+        g_mfg.diagInspSeq = 0;
+        g_mfg.diagInspLastDispatchSeq = 0;
+        g_mfg.hudlessGuardStatus.store(3, std::memory_order_release); // CHECK
+    }
+}
 static void onTelePrepDispatch(uint32_t rW, uint32_t rH, float fovRad) { g_mfg.tele.onPrepDispatch(rW, rH, fovRad); }
 static void flushSessionBenchmark(const char* reason) { g_mfg.tele.flushSessionReport(reason); }
 
@@ -1366,7 +1478,7 @@ static void saveSettingsToIni(const OverlaySettings& cfg, int activeMult, bool m
     g_mfg.atomicSelectedMode.store(cfg.selectedMode, std::memory_order_release);
     if (multChanged) {
         g_mfg.lastRealFramePresentQpc.store(0, std::memory_order_release);
-        g_mfg.requestPacerReset.store(1, std::memory_order_release);
+        upgradePacerReset(1);
         g_mfg.diagPresentLogsLeft.store(16, std::memory_order_release);
     }
     const int archGen = g_mfg.backendArchGen.load(std::memory_order_relaxed);
@@ -1445,6 +1557,11 @@ static void stopDiagProbes() {
     g_mfg.diagPixFenceVal = 0;
     g_mfg.diagPixPhase = 0;
     g_mfg.diagPixHaveG1 = false;
+    // Note: Keep diagInsp* alive across ResizeBuffers because an in-flight Async Compute CL may
+    // still reference them; safely released in finishDestroyContext() after GPU drain.
+}
+
+static void releaseDiagInspectorLocked() {
     if (g_mfg.diagInspPso) { g_mfg.diagInspPso->Release(); g_mfg.diagInspPso = nullptr; }
     if (g_mfg.diagInspRs)  { g_mfg.diagInspRs->Release();  g_mfg.diagInspRs = nullptr; }
     if (g_mfg.diagInspGpu) { g_mfg.diagInspGpu->Release(); g_mfg.diagInspGpu = nullptr; }
@@ -1452,6 +1569,7 @@ static void stopDiagProbes() {
     g_mfg.diagInspDev = nullptr;
     g_mfg.diagInspPending = false;
     g_mfg.diagInspSeq = 0;
+    g_mfg.diagInspLastDispatchSeq = 0;
 }
 
 static void releasePresentGpuResources() {
@@ -1472,7 +1590,10 @@ static void releasePresentGpuResources() {
     g_mfg.pacerRingCount = 0;
     g_mfg.pacerLastMult = 0;
     g_mfg.pacerLastBaseT = 0;
+    g_mfg.pacerLastNetPhaseShiftT = 0;
     g_mfg.pacerDecayStreak = 0;
+    g_mfg.emaG0GpuLagMs.store(0.0f, std::memory_order_relaxed);
+    g_mfg.emaG1GpuLagMs.store(0.0f, std::memory_order_relaxed);
     g_mfg.haveRealTarget = false;
     g_mfg.realPresentTargetQpc = 0;
     g_mfg.realPresentMaxWaitMs = 0.0;
@@ -1502,6 +1623,14 @@ static void unhookSwapChainsLocked() {
             VirtualProtect(g_mfg.hookedRealVt, 42 * sizeof(void*), oldP, &oldP);
         }
         g_mfg.hookedRealVt = nullptr;
+    }
+}
+
+static void waitForActiveRealPresentsZero(DWORD maxMs) {
+    uint64_t deadline = GetTickCount64() + maxMs;
+    while (g_mfg.activeRealPresents.load(std::memory_order_seq_cst) > 0 &&
+           GetTickCount64() < deadline) {
+        Sleep(1);
     }
 }
 
@@ -1541,6 +1670,10 @@ static void releaseAllPresentObjects() {
     if (g_mfg.fence)        { g_mfg.fence->Release();        g_mfg.fence = nullptr; }
     if (g_mfg.fenceEv)      { CloseHandle(g_mfg.fenceEv);    g_mfg.fenceEv = nullptr; }
     g_mfg.fenceVal = 0;
+    if (g_mfg.paceFence)      { g_mfg.paceFence->Release();      g_mfg.paceFence = nullptr; }
+    if (g_mfg.paceFenceG0Evt) { CloseHandle(g_mfg.paceFenceG0Evt); g_mfg.paceFenceG0Evt = nullptr; }
+    if (g_mfg.paceFenceG1Evt) { CloseHandle(g_mfg.paceFenceG1Evt); g_mfg.paceFenceG1Evt = nullptr; }
+    g_mfg.paceFenceSeq = 0;
     if (g_mfg.presentDev)   { g_mfg.presentDev->Release();   g_mfg.presentDev = nullptr; }
     if (g_mfg.presentQueue) { g_mfg.presentQueue->Release(); g_mfg.presentQueue = nullptr; }
     g_mfg.realSC = nullptr;
@@ -1993,9 +2126,12 @@ static void finishDestroyContext(void* ctx) {
     if (toRelease || allContextsGone) {
         waitForActiveDispatchesZero(500);
         if (toRelease) releaseContextPsos(*toRelease);
-        // Safe to release device-level timestamp heap/readback now: AMD's origDestroyContext() has already
+        // Safe to release device-level resources now: AMD's origDestroyContext() has already
         // finished draining both Direct and Async Compute queues before finishDestroyContext() runs!
-        if (allContextsGone) g_mfg.tele.gpuTs.release();
+        if (allContextsGone) {
+            releaseDiagInspectorLocked();
+            g_mfg.tele.gpuTs.release();
+        }
     }
 }
 
@@ -2107,7 +2243,7 @@ static void onPass190Created(
 
         ID3DBlob* sig = nullptr;
         ID3DBlob* sigErr = nullptr;
-        if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigErr)) && sig) {
+        if (SUCCEEDED(zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigErr)) && sig) {
             dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pending.multiRootSig));
             sig->Release();
         }
@@ -2193,8 +2329,11 @@ static bool ensureExtraTextures(ID3D12Device* dev, ID3D12Resource* refOut, int n
     if (g_mfg.extraW != (UINT)rd.Width || g_mfg.extraH != rd.Height ||
         (g_mfg.extraFmt != wantFmt && g_mfg.extraFmt != rd.Format) ||
         (needUav && g_mfg.extraLayersAlloc > 0 && !g_mfg.extraUavCapable)) {
+        const bool wasResizing = g_mfg.scResizing.exchange(true, std::memory_order_seq_cst);
+        waitForActiveRealPresentsZero(500);
         drainPresentQueueGpu();
         releaseExtraTextures();
+        if (!wasResizing) g_mfg.scResizing.store(false, std::memory_order_seq_cst);
     }
     if (g_mfg.extraLayersAlloc >= neededLayers && g_mfg.extraRing[0][neededLayers - 1]) {
         return true;
@@ -2251,6 +2390,12 @@ static bool ensurePresentCmd(ID3D12Resource* bb) {
     if (!g_mfg.fence) {
         if (FAILED(g_mfg.presentDev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_mfg.fence)))) return false;
         g_mfg.fenceEv = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    }
+    if (!g_mfg.paceFence) {
+        if (SUCCEEDED(g_mfg.presentDev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_mfg.paceFence)))) {
+            g_mfg.paceFenceG0Evt = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+            g_mfg.paceFenceG1Evt = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+        }
     }
     for (int i = 0; i < CMD_RING_SLOTS; i++) {
         if (!g_mfg.cmdAlloc[i]) {
@@ -2385,7 +2530,7 @@ static bool ensureHudFixPipeline(ID3D12Device* dev) {
     rsd.pParameters = params;
     ID3DBlob* sig = nullptr;
     ID3DBlob* sigErr = nullptr;
-    hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigErr);
+    hr = zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigErr);
     if (sigErr) sigErr->Release();
     if (FAILED(hr) || !sig) { cs->Release(); hudFixDisable("root signature serialize failed"); return false; }
     hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_mfg.hudRootSig));
@@ -2598,12 +2743,39 @@ static HANDLE getThreadHiResTimer() {
     return tls.h;
 }
 
-static void hybridWaitUntil(int64_t targetQpc, double maxWaitMs) {
+static void hybridWaitUntil(
+    int64_t targetQpc,
+    double maxWaitMs,
+    ID3D12Fence* watchFence = nullptr,
+    UINT64 watchVal = 0,
+    HANDLE watchEvt = nullptr,
+    int64_t* outFenceDoneQpc = nullptr)
+{
+    if (outFenceDoneQpc) *outFenceDoneQpc = 0;
     if (g_mfg.qpcFreq.QuadPart <= 0 || maxWaitMs <= 0.1) return;
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     int64_t maxTicks = (int64_t)(maxWaitMs * (double)g_mfg.qpcFreq.QuadPart / 1000.0);
     if (targetQpc > now.QuadPart + maxTicks) targetQpc = now.QuadPart + maxTicks;
+
+    bool watchArmed = false;
+    auto checkWatch = [&]() {
+        if (!watchFence || !outFenceDoneQpc || *outFenceDoneQpc != 0) return;
+        if (watchFence->GetCompletedValue() >= watchVal) {
+            LARGE_INTEGER fq{};
+            QueryPerformanceCounter(&fq);
+            *outFenceDoneQpc = fq.QuadPart;
+            watchFence = nullptr;
+            watchArmed = false;
+        }
+    };
+    checkWatch();
+    if (watchFence && watchEvt && outFenceDoneQpc && *outFenceDoneQpc == 0) {
+        ResetEvent(watchEvt);
+        if (SUCCEEDED(watchFence->SetEventOnCompletion(watchVal, watchEvt))) {
+            watchArmed = true;
+        }
+    }
 
     HANDLE hTimer = getThreadHiResTimer();
     const int64_t spinMargin = hTimer
@@ -2615,6 +2787,7 @@ static void hybridWaitUntil(int64_t targetQpc, double maxWaitMs) {
             g_mfg.scResizing.load(std::memory_order_relaxed)) {
             return;
         }
+        checkWatch();
         int64_t rem = targetQpc - now.QuadPart;
         if (rem > spinMargin) {
             if (hTimer) {
@@ -2624,7 +2797,15 @@ static void hybridWaitUntil(int64_t targetQpc, double maxWaitMs) {
                     LARGE_INTEGER due{};
                     due.QuadPart = -wait100ns;
                     if (SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) {
-                        WaitForSingleObject(hTimer, 30);
+                        if (watchArmed && watchEvt) {
+                            HANDLE hs[2] = { hTimer, watchEvt };
+                            DWORD wr = WaitForMultipleObjects(2, hs, FALSE, 30);
+                            if (wr == WAIT_OBJECT_0 + 1) {
+                                checkWatch();
+                            }
+                        } else {
+                            WaitForSingleObject(hTimer, 30);
+                        }
                     } else {
                         SwitchToThread();
                     }
@@ -2641,6 +2822,7 @@ static void hybridWaitUntil(int64_t targetQpc, double maxWaitMs) {
         }
         QueryPerformanceCounter(&now);
     }
+    checkWatch();
 }
 
 static void recordCopy(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, ID3D12Resource* src) {
@@ -2662,7 +2844,7 @@ static void recordCopy(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, ID3D1
     }
     if (sw == g_mfg.cachedBbW && sh == g_mfg.cachedBbH && hudFixStripSrgb(sfmt) == hudFixStripSrgb(g_mfg.cachedBbFmt)) {
         cl->CopyResource(dst, src);
-    } else {
+    } else if (hudFixStripSrgb(sfmt) == hudFixStripSrgb(g_mfg.cachedBbFmt)) {
         UINT cw = std::min(sw, g_mfg.cachedBbW);
         UINT ch = std::min(sh, g_mfg.cachedBbH);
         D3D12_TEXTURE_COPY_LOCATION dLoc = {dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}; dLoc.SubresourceIndex = 0;
@@ -3038,6 +3220,7 @@ static bool runDiagPass190Inspector(
     EngineState::PfnClDispatch dispFn)
 {
     const bool wantGuard = !g_mfg.hudlessGuardChecked &&
+                           (g_mfg.disableHudlessCfg.load(std::memory_order_relaxed) == 0) &&
                            g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                            !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
     if ((!g_mfg.pacingDiagEnabled && !wantGuard) || g_mfg.diagInspFailed || !dev || !cl) return false;
@@ -3047,7 +3230,7 @@ static bool runDiagPass190Inspector(
                                         (seq > 38ULL && (seq % 90ULL) == 0ULL && seq <= 18000ULL));
     if (!hitDiag && !hitGuard) return false;
 
-    if (g_mfg.diagInspPending && g_mfg.diagInspRb) {
+    if (g_mfg.diagInspPending && g_mfg.diagInspRb && (seq >= g_mfg.diagInspLastDispatchSeq + 4ULL)) {
         const uint32_t* u = nullptr;
         D3D12_RANGE rr = { 0, 128 };
         if (SUCCEEDED(g_mfg.diagInspRb->Map(0, &rr, (void**)&u)) && u) {
@@ -3070,15 +3253,18 @@ static bool runDiagPass190Inspector(
                         g_mfg.hudlessGuardBlackStreak = 0;
                         g_mfg.hudlessGuardStatus.store(1, std::memory_order_release); // OK
                     }
-                } else if (uiLit >= 10u && hiCnt >= 20u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.0008f) {
+                } else if (uiLit >= 10u && hiCnt >= 20u && !isReset && std::isfinite(maxFlow) && maxFlow > 0.0032f) {
                     // Exact 0.0000 across all 25 grid points (rgb1Any==0) while presentColor is brightly lit (>=10/25)
                     // and hudAlpha>=0.999 across >=20/25 points during active non-reset motion -> broken all-black HUDLess!
+                    // (Do NOT suppress small constant optical-flow bias; timed self-heal re-probes handle loading screens.)
                     g_mfg.hudlessGuardOkStreak = 0;
                     g_mfg.hudlessGuardBlackStreak++;
                     if (g_mfg.hudlessGuardBlackStreak >= 4) {
                         g_mfg.autoDisableHudless.store(true, std::memory_order_release);
                         g_mfg.hudlessGuardStatus.store(2, std::memory_order_release); // FALLBACK
                         g_mfg.hudlessGuardChecked = true;
+                        g_mfg.hudlessGuardTrips++;
+                        g_mfg.hudlessGuardTripTick = GetTickCount64();
                         if (g_mfg.log) {
                             g_mfg.log("[RDNA-MLFG] AUTO-HUDLESS-GUARD: Detected broken exact-zero HUDLess texture (rgb1Any=0/25 vs presentColor=%u/25 lit, maxFlow=%.4f, hudAlpha>=0.99=%u/25) -> switching to presentColor fallback for true MLFG interpolation!\n",
                                 uiLit, maxFlow, hiCnt);
@@ -3151,7 +3337,7 @@ static bool runDiagPass190Inspector(
         rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_ROOT_SIGNATURE_DESC rsd = { 3, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
         ID3DBlob* sig = nullptr; ID3DBlob* serr = nullptr;
-        hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
+        hr = zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
         if (serr) serr->Release();
         if (FAILED(hr) || !sig) { cs->Release(); g_mfg.diagInspFailed = true; return false; }
         hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_mfg.diagInspRs));
@@ -3207,6 +3393,7 @@ static bool runDiagPass190Inspector(
     cl->ResourceBarrier(1, &b2);
 
     g_mfg.diagInspPending = true;
+    g_mfg.diagInspLastDispatchSeq = seq;
     return true;
 }
 
@@ -3347,9 +3534,11 @@ static bool tryFusedMultiDispatch(
     cl->SetComputeRoot32BitConstant(4, fuseHudRaw ? 1u : 0u, 0);
     dispFn(cl, gx, gy, gz);
 
-    // 4b. Dedicated No-HUDLess UI/Ghost/Dialogue/Wipe post-pass: runs ONLY when HUDLess=NO (0.000 ms on HUDLess=YES!)
-    const bool noHudlessNow = !hasT7 || !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
-                              g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+    // 4b. Dedicated No-HUDLess UI/Ghost/Dialogue/Wipe post-pass: runs ONLY when HUDLess=NO AND presentCallback=NO
+    //     (0.000 ms on both HUDLess=YES games and presentCallback/HUD-FIX games like Mafia 4!)
+    const bool noHudlessNow = (!hasT7 || !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
+                               g_mfg.autoDisableHudless.load(std::memory_order_relaxed)) &&
+                              !g_mfg.hasPresentCb.load(std::memory_order_acquire);
     if (noHudlessNow && ps->psoNoHudPost && cp->ghostMaskBuf) {
         D3D12_RESOURCE_BARRIER uavBar = {};
         uavBar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -3418,8 +3607,9 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         if (cp && cp->set4k.psoStock190 && g_mfg.curClPso == cp->set4k.psoStock190)      ps = &cp->set4k;
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
         if (ps && g_mfg.curDispatchOut && g_mfg.curDispatchMult <= 2) {
-            const bool noHudlessNow = !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
-                                      g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+            const bool noHudlessNow = (!g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
+                                       g_mfg.autoDisableHudless.load(std::memory_order_relaxed)) &&
+                                      !g_mfg.hasPresentCb.load(std::memory_order_acquire);
             auto psoFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
                                           : g_mfg.origSetPSO.load(std::memory_order_relaxed);
             ID3D12PipelineState* psoT50 = (activeScaleSlot(cp->scale) && cp->hotSwap.psoPass190Scaled)
@@ -3644,12 +3834,13 @@ static HRESULT handleProxyPresent(
     const DXGI_PRESENT_PARAMETERS* params)
 {
     static thread_local bool tls_inProxyPresent = false;
-    auto callOrig = [&]() -> HRESULT {
+    auto callOrigWith = [&](UINT si, UINT fl) -> HRESULT {
         if (params && g_mfg.origProxyPresent1) {
-            return g_mfg.origProxyPresent1((IDXGISwapChain1*)sc, syncInterval, flags, params);
+            return g_mfg.origProxyPresent1((IDXGISwapChain1*)sc, si, fl, params);
         }
-        return g_mfg.origProxyPresent(sc, syncInterval, flags);
+        return g_mfg.origProxyPresent(sc, si, fl);
     };
+    auto callOrig = [&]() -> HRESULT { return callOrigWith(syncInterval, flags); };
 
     if (sc != (IDXGISwapChain*)g_mfg.proxySC || tls_inProxyPresent || (flags & DXGI_PRESENT_TEST) ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst)) {
@@ -3753,7 +3944,7 @@ static HRESULT handleProxyPresent(
                 g_mfg.emaGameBaseDtMs.store(safeFastMs, std::memory_order_relaxed);
             }
             g_mfg.vrrNextProxyQpc = 0;
-            g_mfg.requestPacerReset.store(1, std::memory_order_release);
+            upgradePacerReset(1);
         }
         { std::lock_guard<std::mutex> lk(g_mfg.cfgMtx); g_mfg.uiCfg = cfg; }
         g_mfg.dfgUpSinceTick = 0;
@@ -3786,11 +3977,13 @@ static HRESULT handleProxyPresent(
             cfg.selectedMode, curMult, fgOn,
             cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps);
     }
-    const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF) ? 0.0 : ((double)effHz * 0.965); // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
+    const double vrrMaxOutFps = (cfg.vrrMode == VRR_OFF)
+        ? ((syncInterval > 0 || g_mfg.gameRequestedVsync.load(std::memory_order_acquire)) && monHz >= 30 ? ((double)monHz * 0.990) : 0.0)
+        : ((double)effHz * 0.965); // e.g. 231.6 FPS @ 240Hz, 139.0 FPS @ 144Hz
     const double monFallbackOutFps = (monHz >= 30) ? ((double)monHz * 0.965) : (double)cfg.dfgTargetFps;
     // DFG scaling goal NEVER collapses to 0 when VRR=OFF:
     //   - DfgAuto=1 + VRR!=OFF -> fills VRR ceiling (e.g. 231.6 FPS @ 240Hz)
-    //   - DfgAuto=1 + VRR==OFF -> scales toward active monitor refresh (without engaging VRR limiter!)
+    //   - DfgAuto=1 + VRR==OFF -> scales toward active monitor refresh (without engaging VRR limiter unless VSync=1)
     //   - DfgAuto=0 (Fixed TGT) -> always targets & locks cfg.dfgTargetFps (even if VRR=OFF!)
     const double dfgGoalOutFps = (cfg.selectedMode == MODE_DFG)
         ? (cfg.dfgAuto ? ((vrrMaxOutFps >= 40.0) ? vrrMaxOutFps : monFallbackOutFps) : (double)cfg.dfgTargetFps)
@@ -3801,12 +3994,11 @@ static HRESULT handleProxyPresent(
     g_mfg.activeTargetOutFps.store(targetOutFps, std::memory_order_relaxed);
 
     // 4. Track BOTH CPU render time AND real hardware GPU 3D/Compute busy ratio (D3DKMT) for Dynamic MFG!
-    //    Why both? When VRR cap sleeps the CPU (vrrWaitMs > 0), the GPU finishes rendering asynchronously in
-    //    parallel, making CPU-only render time appear falsely fast (~3 ms -> 300 FPS). Taking
-    //    trueUncappedBaseFps = min(cpuUncappedFps, currentBaseFps / gpuUtil) captures BOTH GPU-bound and
-    //    CPU-bound bottlenecks accurately with ZERO 2x<->3x ping-pong oscillation!
     pollGpuUtil(enterProxyQpc.QuadPart);
-    const double rawRenderMs = gameEngineMs + g_mfg.lastOrigProxyMs;
+    const double effProxyMs = (g_mfg.emaVrrWaitMs >= 0.5 || targetOutFps >= 30.0)
+        ? std::min(g_mfg.lastOrigProxyMs, 2.5)
+        : g_mfg.lastOrigProxyMs;
+    const double rawRenderMs = gameEngineMs + effProxyMs;
     if (rawRenderMs > 1.0 && rawRenderMs < 80.0) {
         double alpha = (rawRenderMs > g_mfg.emaUncappedRenderMs) ? 0.25 : 0.10;
         g_mfg.emaUncappedRenderMs = g_mfg.emaUncappedRenderMs * (1.0 - alpha) + rawRenderMs * alpha;
@@ -3934,7 +4126,7 @@ static HRESULT handleProxyPresent(
                 curMult = newMult;
                 g_mfg.multiplier.store(curMult, std::memory_order_release);
                 g_mfg.haveRealTarget = false;
-                g_mfg.requestPacerReset.store(1, std::memory_order_release);
+                upgradePacerReset(1);
                 g_mfg.dfgLastSwitchTick = nowTick;
                 g_mfg.dfgUpSinceTick = 0;
                 g_mfg.dfgProbeReadySinceTick = 0;
@@ -3956,7 +4148,7 @@ static HRESULT handleProxyPresent(
                 curMult = newMult;
                 g_mfg.multiplier.store(curMult, std::memory_order_release);
                 g_mfg.haveRealTarget = false;
-                g_mfg.requestPacerReset.store(1, std::memory_order_release);
+                upgradePacerReset(1);
                 g_mfg.dfgLastSwitchTick = nowTick;
                 g_mfg.dfgLastDownTick = nowTick;
                 g_mfg.dfgPreProbeUtil = haveGpu ? gpuUtilNow : 0.0;
@@ -4052,9 +4244,17 @@ static HRESULT handleProxyPresent(
 
     // 4. Invoke AMD's origProxyPresent (which may invoke fgCallback -> dispatchFrameGenMfg);
     //    we track dispatches via monotonic atomic sequence so manual pre-Present or async dispatches are never lost!
+    //    Auto-bypass in-game VSync (syncInterval > 0) on proxySC while FG is active so AMD's internal SwapChain
+    //    never deadlocks/caps high-multiplier MFG (5x/6x) at 240Hz/N; handleRealPresent preserves Tear-Free Mailbox!
+    g_mfg.gameRequestedVsync.store(syncInterval > 0, std::memory_order_release);
+    const bool fseBlocked = g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
+                            !g_mfg.realScCanTear.load(std::memory_order_acquire);
+    const bool bypassProxyVsync = fgOn && (curMult >= 2) && (syncInterval > 0) && !fseBlocked;
+    const UINT proxySi = bypassProxyVsync ? 0u : syncInterval;
+    const UINT proxyFl = bypassProxyVsync ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : flags;
     LARGE_INTEGER p0{}, p1{};
     QueryPerformanceCounter(&p0);
-    HRESULT hr = callOrig();
+    HRESULT hr = callOrigWith(proxySi, proxyFl);
     QueryPerformanceCounter(&p1);
     g_mfg.lastProxyExitQpc = p1.QuadPart;
     const double origProxyMs = double(p1.QuadPart - p0.QuadPart) / qpcMs;
@@ -4435,7 +4635,9 @@ static HRESULT handleRealPresent(
         const double subDtMs = (qpcMs > 0.0) ? ((double)subTicks / qpcMs) : 0.0;
         const LARGE_INTEGER tG0 = enterQpc;
 
-        const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) || (syncInterval > 0);
+        const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) ||
+                                  (syncInterval > 0) ||
+                                  g_mfg.gameRequestedVsync.load(std::memory_order_acquire);
         const bool canInjectTearing = !wantTearFree &&
                                       g_mfg.realScCanTear.load(std::memory_order_acquire) &&
                                       !g_mfg.realScIsFullscreen.load(std::memory_order_acquire) &&
@@ -4469,6 +4671,15 @@ static HRESULT handleRealPresent(
             bb0 = nullptr;
 
             if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 1, mult);
+            UINT64 g0PaceFv = 0;
+            int64_t g0SigQpc = 0;
+            if (g_mfg.paceFence && g_mfg.paceFenceG0Evt) {
+                g0PaceFv = ++g_mfg.paceFenceSeq;
+                g_mfg.presentQueue->Signal(g_mfg.paceFence, g0PaceFv);
+                LARGE_INTEGER sq{};
+                QueryPerformanceCounter(&sq);
+                g0SigQpc = sq.QuadPart;
+            }
             LARGE_INTEGER c0{}, c1{};
             QueryPerformanceCounter(&c0);
             HRESULT hr = presentSubFrame(subFlags);
@@ -4483,6 +4694,12 @@ static HRESULT handleRealPresent(
 
             double origMidMaxMs = 0.0, origLMs = 0.0;
             void* al2Ext = resolveAmdAntiLag2Ext(sc);
+            UINT64 g1PaceFv = 0;
+            int64_t g1SigQpc = 0;
+            int64_t effAnchorQpc = tG0.QuadPart;
+            int64_t effSubTicks  = subTicks;
+            double  effSubDtMs   = subDtMs;
+            int64_t leadBiasTicks = 0;
             for (int e = 0; e < ent.extraCnt; ++e) {
                 if (!canContinue() || !g_mfg.extraRing[ent.ringSlot][e]) break;
                 // Pre-stage GPU sub-frame blit IMMEDIATELY after previous Present() rotates FLIP_DISCARD backbuffer,
@@ -4498,11 +4715,124 @@ static HRESULT handleRealPresent(
                 }
                 bbE->Release();
 
-                hybridWaitUntil(tG0.QuadPart + (int64_t)(e + 1) * subTicks, subDtMs);
+                if (e == 0 && g0PaceFv > 0 && g_mfg.paceFence && g_mfg.paceFenceG0Evt && g_mfg.pacerHookActive && amdD1 > 0 && qpcMs > 0.0) {
+                    // GPU-Anchored Sub-Frame Pacing:
+                    // Wait (0% CPU spin, strictly bounded before amdD1!) for G0 to finish on GPU before scheduling G1..G_{N-2}.
+                    const int64_t exitMarginTicks = (int64_t)(0.45 * qpcMs);
+                    const int64_t exitLimitQpc    = tG0.QuadPart + std::max<int64_t>(0, amdD1 - exitMarginTicks);
+                    const int64_t minTailTicks    = (int64_t)((0.85 * (double)ent.extraCnt + 0.55) * qpcMs);
+                    const int64_t maxAnchorQpc    = std::max(tG0.QuadPart + subTicks, exitLimitQpc - minTailTicks);
+                    const int64_t clampedAnchorLimit = std::min(maxAnchorQpc, exitLimitQpc);
+                    const bool g0AlreadyDoneOnEntry = (g_mfg.paceFence->GetCompletedValue() >= g0PaceFv);
+                    int64_t g0DoneQpc = 0;
+                    bool g0TimedOut = false;
+                    if (g0AlreadyDoneOnEntry) {
+                        LARGE_INTEGER nq{};
+                        QueryPerformanceCounter(&nq);
+                        g0DoneQpc = nq.QuadPart;
+                    } else {
+                        LARGE_INTEGER nq{};
+                        QueryPerformanceCounter(&nq);
+                        if (nq.QuadPart < clampedAnchorLimit) {
+                            ResetEvent(g_mfg.paceFenceG0Evt);
+                            if (SUCCEEDED(g_mfg.paceFence->SetEventOnCompletion(g0PaceFv, g_mfg.paceFenceG0Evt))) {
+                                if (g_mfg.paceFence->GetCompletedValue() >= g0PaceFv) {
+                                    QueryPerformanceCounter(&nq);
+                                    g0DoneQpc = nq.QuadPart;
+                                } else {
+                                    HANDLE hTimer = getThreadHiResTimer();
+                                    int64_t remTicks = clampedAnchorLimit - nq.QuadPart;
+                                    DWORD wMs = (DWORD)std::clamp((int)std::ceil(double(remTicks) / qpcMs), 1, 16);
+                                    if (hTimer && remTicks > 0) {
+                                        int64_t wait100ns = (int64_t)((double)remTicks * (10000000.0 / (double)g_mfg.qpcFreq.QuadPart));
+                                        if (wait100ns > 1000LL) {
+                                            LARGE_INTEGER due{};
+                                            due.QuadPart = -wait100ns;
+                                            SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
+                                            HANDLE hs[2] = { g_mfg.paceFenceG0Evt, hTimer };
+                                            WaitForMultipleObjects(2, hs, FALSE, wMs);
+                                        } else {
+                                            WaitForSingleObject(g_mfg.paceFenceG0Evt, wMs);
+                                        }
+                                    } else {
+                                        WaitForSingleObject(g_mfg.paceFenceG0Evt, wMs);
+                                    }
+                                    if (g_mfg.paceFence->GetCompletedValue() >= g0PaceFv) {
+                                        QueryPerformanceCounter(&nq);
+                                        g0DoneQpc = nq.QuadPart;
+                                    }
+                                }
+                            }
+                        }
+                        if (g0DoneQpc == 0 && g_mfg.paceFence->GetCompletedValue() >= g0PaceFv) {
+                            QueryPerformanceCounter(&nq);
+                            g0DoneQpc = nq.QuadPart;
+                        }
+                        if (g0DoneQpc == 0) g0TimedOut = true;
+                    }
+
+                    const double measMs = (g0DoneQpc > g0SigQpc)
+                        ? (double(g0DoneQpc - g0SigQpc) / qpcMs)
+                        : (std::max(subDtMs, double(clampedAnchorLimit - g0SigQpc) / qpcMs) + 0.5);
+                    if (measMs >= 0.0 && measMs < 40.0) {
+                        float prev = g_mfg.emaG0GpuLagMs.load(std::memory_order_relaxed);
+                        float alpha = (prev <= 0.01f) ? 1.0f : ((measMs > prev) ? 0.30f : 0.20f);
+                        g_mfg.emaG0GpuLagMs.store(prev * (1.0f - alpha) + (float)measMs * alpha, std::memory_order_relaxed);
+                    }
+
+                    const double g1BaseMs = (double)g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
+                    const double refLagMs = (mult >= 4 && g1BaseMs > 0.05) ? std::clamp(g1BaseMs, 0.35, 1.20) : 0.80;
+                    if (!g0TimedOut && !g0AlreadyDoneOnEntry && g0DoneQpc > 0 && measMs > refLagMs + 0.50 && g0DoneQpc < exitLimitQpc) {
+                        // G0 finished late on GPU: anchor G1..G_{N-2} evenly across [G0_gpu_done, R_n_gpu_est]
+                        // while strictly staying <= exitLimitQpc so R_n is NEVER delayed!
+                        const int64_t rGpuEstQpc = tG0.QuadPart + amdD1 + (int64_t)(refLagMs * qpcMs);
+                        const int64_t remGpuTicks = std::max<int64_t>(0, rGpuEstQpc - g0DoneQpc);
+                        const int64_t idealStep = remGpuTicks / (int64_t)(ent.extraCnt + 1);
+                        const int64_t leadBias  = (int64_t)(std::min(0.45, refLagMs * 0.45) * qpcMs);
+                        const int64_t maxStep   = std::max<int64_t>(0, (exitLimitQpc - g0DoneQpc + leadBias) / (int64_t)ent.extraCnt);
+                        effAnchorQpc  = g0DoneQpc;
+                        leadBiasTicks = leadBias;
+                        effSubTicks   = std::min(std::min(idealStep, subTicks), maxStep);
+                        effSubDtMs    = (double)effSubTicks / qpcMs;
+                    } else if (g0TimedOut) {
+                        // Equal remaining spacing fallback across [clampedAnchorLimit, exitLimitQpc] on timeout
+                        const int64_t remAvail = std::max<int64_t>(0, exitLimitQpc - clampedAnchorLimit);
+                        effAnchorQpc  = clampedAnchorLimit;
+                        leadBiasTicks = 0;
+                        effSubTicks   = std::min(subTicks, remAvail / (int64_t)std::max(1, ent.extraCnt));
+                        effSubDtMs    = (double)effSubTicks / qpcMs;
+                    }
+                    int64_t tgtQpc = effAnchorQpc + (int64_t)(e + 1) * effSubTicks - leadBiasTicks;
+                    if (tgtQpc > exitLimitQpc) tgtQpc = exitLimitQpc;
+                    hybridWaitUntil(tgtQpc, std::max(effSubDtMs, subDtMs));
+                } else if (e == 1 && g1PaceFv > 0 && g_mfg.paceFenceG1Evt) {
+                    int64_t doneQpc = 0;
+                    int64_t tgtQpc = effAnchorQpc + (int64_t)(e + 1) * effSubTicks - leadBiasTicks;
+                    hybridWaitUntil(tgtQpc, std::max(effSubDtMs, subDtMs),
+                        g_mfg.paceFence, g1PaceFv, g_mfg.paceFenceG1Evt, &doneQpc);
+                    if (doneQpc > g1SigQpc && qpcMs > 0.0) {
+                        double measMs = double(doneQpc - g1SigQpc) / qpcMs;
+                        if (measMs >= 0.0 && measMs < 20.0) {
+                            float prev = g_mfg.emaG1GpuLagMs.load(std::memory_order_relaxed);
+                            float alpha = (prev <= 0.01f) ? 1.0f : 0.20f;
+                            g_mfg.emaG1GpuLagMs.store(prev * (1.0f - alpha) + (float)measMs * alpha, std::memory_order_relaxed);
+                        }
+                    }
+                } else {
+                    int64_t tgtQpc = effAnchorQpc + (int64_t)(e + 1) * effSubTicks - leadBiasTicks;
+                    hybridWaitUntil(tgtQpc, std::max(effSubDtMs, subDtMs));
+                }
                 if (!canContinue()) break;
 
                 if (al2Ext) markAmdAntiLag2Ext(al2Ext, true); // INTERPOLATED (0x0C) ONLY — AMD handles single REAL (0x04) on R_n!
                 if (g_mfg.pacingDiagEnabled) diagRecordPresent(sc, 2 + e, mult);
+                if (e == 0 && ent.extraCnt >= 2 && g_mfg.paceFence && g_mfg.paceFenceG1Evt) {
+                    g1PaceFv = ++g_mfg.paceFenceSeq;
+                    g_mfg.presentQueue->Signal(g_mfg.paceFence, g1PaceFv);
+                    LARGE_INTEGER sq{};
+                    QueryPerformanceCounter(&sq);
+                    g1SigQpc = sq.QuadPart;
+                }
                 QueryPerformanceCounter(&c0);
                 hr = presentSubFrame(subFlags);
                 QueryPerformanceCounter(&c1);
@@ -4591,14 +4921,21 @@ static HRESULT handleRealPresent(
     if (g_mfg.pacingDiagEnabled && fgActive) {
         diagRecordPresent(sc, ent.isGenerated ? 1 : 0, ent.mult);
     }
+    if (fgActive && ent.mult <= 2 && sc != g_mfg.al2NegCachedSc) {
+        resolveAmdAntiLag2Ext(sc);
+    }
 
     LARGE_INTEGER r0{}, r1{};
     QueryPerformanceCounter(&r0);
     if (!ent.isGenerated) {
         g_mfg.lastRealFramePresentQpc.store(r0.QuadPart, std::memory_order_release);
     }
-    const bool fgVsyncBypass = fgActive && (g_mfg.multiplier.load(std::memory_order_relaxed) >= 2);
-    const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) || (syncInterval > 0);
+    const bool isFseReal = g_mfg.realScIsFullscreen.load(std::memory_order_acquire);
+    const bool canTearReal = g_mfg.realScCanTear.load(std::memory_order_acquire);
+    const bool fgVsyncBypass = fgActive && (g_mfg.multiplier.load(std::memory_order_relaxed) >= 2) && (!isFseReal || canTearReal);
+    const bool wantTearFree = g_mfg.tearFreeMailbox.load(std::memory_order_acquire) ||
+                              (syncInterval > 0) ||
+                              g_mfg.gameRequestedVsync.load(std::memory_order_acquire);
     const UINT useSi = (fgVsyncBypass && syncInterval > 0) ? 0 : syncInterval;
     UINT useFlags = wantTearFree ? (flags & ~DXGI_PRESENT_ALLOW_TEARING) : flags;
     bool addedTearing = false;
@@ -5026,15 +5363,18 @@ static bool tryHandleSwapChainCreate(
                 }
                 void** vt = *(void***)fac2;
                 DWORD oldP = 0;
-                VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP);
-                auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
-                g_mfg.origCreateScForHwnd = saved;
-                InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
+                if (VirtualProtect(&vt[15], sizeof(void*), PAGE_READWRITE, &oldP)) {
+                    auto saved = (decltype(g_mfg.origCreateScForHwnd))vt[15];
+                    g_mfg.origCreateScForHwnd = saved;
+                    InterlockedExchangePointer(&vt[15], (void*)hook_CreateSwapChainForHwnd);
 
-                outRc = origCreateContext(context, desc, memCb);
+                    outRc = origCreateContext(context, desc, memCb);
 
-                InterlockedExchangePointer(&vt[15], (void*)saved);
-                VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
+                    InterlockedExchangePointer(&vt[15], (void*)saved);
+                    VirtualProtect(&vt[15], sizeof(void*), oldP, &oldP);
+                } else {
+                    outRc = origCreateContext(context, desc, memCb);
+                }
                 fac2->Release();
             } else {
                 outRc = origCreateContext(context, desc, memCb);
@@ -5248,6 +5588,11 @@ static uint32_t dispatchFrameGenMfg(
     const uint64_t nowDispTick = GetTickCount64();
     const uint64_t prevDispTick = g_mfg.lastFgDispatchTick.exchange(nowDispTick, std::memory_order_acq_rel);
     const bool fgJustResumed = (prevDispTick == 0 || (nowDispTick - prevDispTick) > 500ULL);
+    const uint8_t* raw = (const uint8_t*)desc;
+    const bool isResetFrame = (raw[268] != 0);
+    // Delayed self-heal re-probe: if AUTO-HUDLESS-GUARD tripped during a startup splash/loading screen
+    // (where HUDLess was temporarily black), re-probe at 10s / 25s / 45s or on scene reset cut (>=2s cooldown), up to 5 trips!
+    maybeTickHudlessSelfHeal(isResetFrame);
     g_mfg.dispatchedFrameSeq.fetch_add(1, std::memory_order_acq_rel);
     ActiveGuard activeDispatchGuard(g_mfg.activeMfgDispatches);
 
@@ -5277,8 +5622,6 @@ static uint32_t dispatchFrameGenMfg(
         g_mfg.presentQueueFifo.push_back({false, m, -1, 0});
     };
 
-    const uint8_t* raw = (const uint8_t*)desc;
-    const bool isResetFrame = (raw[268] != 0);
     // Capture HDR transfer function & luminance metadata cleanly once/when changed
     {
         static uint32_t sLastTf = 0xFFFFFFFFu;
@@ -5302,8 +5645,13 @@ static uint32_t dispatchFrameGenMfg(
     const bool needHudGuard     = !g_mfg.hudlessGuardChecked &&
                                   g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
                                   !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
+    const bool needNoHudless2x  = (mult <= 2) &&
+                                  (!g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
+                                   g_mfg.autoDisableHudless.load(std::memory_order_acquire)) &&
+                                  !g_mfg.hasPresentCb.load(std::memory_order_acquire);
+    const bool needDiag         = g_mfg.pacingDiagEnabled;
 
-    if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard) || isResetFrame || !contextPtr || !cl || !out0 ||
+    if ((mult <= 2 && !needNeuralScale && !needPsoSwap && !hotSwapRequested && !needHudGuard && !needNoHudless2x && !needDiag) || isResetFrame || !contextPtr || !cl || !out0 ||
         g_mfg.scShuttingDown.load(std::memory_order_seq_cst) ||
         g_mfg.scResizing.load(std::memory_order_seq_cst)) {
         ID3D12Device* tsDev = g_mfg.lastFgDevice.load(std::memory_order_acquire);
@@ -5364,8 +5712,9 @@ static uint32_t dispatchFrameGenMfg(
                                !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
         const bool wantNoHudless2x = (mult <= 2) &&
                                      (!g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) ||
-                                      g_mfg.autoDisableHudless.load(std::memory_order_acquire));
-        if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x) {
+                                      g_mfg.autoDisableHudless.load(std::memory_order_acquire)) &&
+                                     !g_mfg.hasPresentCb.load(std::memory_order_acquire);
+        if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || g_mfg.pacingDiagEnabled) {
             effMult = wantMfg ? mult : 2;
             slot = wantMfg ? (int)(g_mfg.writeSlotSeq.fetch_add(1, std::memory_order_relaxed) % RING_SLOTS) : -1;
             if (wantMfg && slot >= 0 && hudFixWanted() && ensureHudRawTextures(fgDev)) {

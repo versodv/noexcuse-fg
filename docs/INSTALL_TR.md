@@ -11,7 +11,7 @@
 
 ## 1. Oyuncular İçin Hızlı Kurulum (Derleyici / `g++` Gerekmez!)
 
-1. **`noexcuse-fg-v1.5.5.6-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\NoExcuse\`).
+1. **`noexcuse-fg-v1.5.5.7-release.zip`** dosyasını bilgisayarınızda bir klasöre çıkarın (ör. `C:\NoExcuse\`).
 2. Doğrudan **`install_game.bat`** dosyasına çift tıklayın (veya oyun klasörünü üzerine sürükleyip bırakın):
    - **Adım 1/2 (Bilgisayarda tek seferlik otomatik kurulum):** GPU neslinizi ve `%LOCALAPPDATA%\RDNA3-MLFG\` önbelleğini kontrol eder.
      - **RDNA 4 (`RX 9000`):** Yerel shader derlemesini otomatik atlar; yalnızca eski FSR `3.1.x / 4.0.1` oyunları için gerekiyorsa `fsr402_core.dll`'i önbelleğe alır.

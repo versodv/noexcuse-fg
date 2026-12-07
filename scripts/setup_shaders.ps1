@@ -168,58 +168,112 @@ function Find-OfficialFsr402Auto() {
         if (Test-OfficialFsr402Dll $c) { return $c }
     }
 
-    Write-Host "Auto-scanning for official AMD FSR 4.0.2 (~28.3 MB) DLL (Steam, Epic, GOG, XboxGames, Downloads)..." -ForegroundColor Cyan
+    Write-Host "Auto-scanning for official AMD FSR 4.0.2 (~28.3 MB) DLL (Steam, Epic, GOG, Xbox, DODI/FitGirl, Downloads)..." -ForegroundColor Cyan
     $libPaths = [System.Collections.Generic.List[string]]::new()
+    $addLib = {
+        param([string]$p)
+        if (!$p) { return }
+        $np = $p.Trim().Trim('"').Replace('/', '\')
+        if ($np.StartsWith('\\?\')) { $np = $np.Substring(4) }
+        $np = $np.TrimEnd('\')
+        $isExcl = [System.Text.RegularExpressions.Regex]::IsMatch($np, '\\(yedek|belgeler|windowsapps|windows)(\\|$)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        if ($np -and ($np -notmatch '^[A-Za-z]:$') -and !$isExcl -and [System.IO.Directory]::Exists($np) -and !($libPaths -contains $np)) {
+            $libPaths.Add($np)
+        }
+    }
+    $fixedDrives = @()
+    try { $fixedDrives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name }) }
+    catch { $fixedDrives = @("C:\") }
+
     # 2) Steam libraries
     $steamRoots = [System.Collections.Generic.List[string]]::new()
-    try {
-        $regSteam = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
-        if ($regSteam) { $steamRoots.Add($regSteam.Replace("/", "\")) }
-    } catch {}
+    foreach ($sk in @(
+        @{ Key = "HKCU:\Software\Valve\Steam"; Val = "SteamPath" },
+        @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"; Val = "InstallPath" },
+        @{ Key = "HKLM:\SOFTWARE\Valve\Steam"; Val = "InstallPath" }
+    )) {
+        try {
+            $sv = (Get-ItemProperty $sk.Key -ErrorAction SilentlyContinue).($sk.Val)
+            if ($sv) { $sv = $sv.Replace("/", "\").TrimEnd('\'); if ([System.IO.Directory]::Exists($sv) -and !($steamRoots -contains $sv)) { $steamRoots.Add($sv) } }
+        } catch {}
+    }
     foreach ($defSteam in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
-        if ((Test-Path $defSteam) -and !($steamRoots -contains $defSteam)) { $steamRoots.Add($defSteam) }
+        if ([System.IO.Directory]::Exists($defSteam) -and !($steamRoots -contains $defSteam)) { $steamRoots.Add($defSteam) }
     }
     foreach ($sr in $steamRoots) {
-        if (Test-Path (Join-Path $sr "steamapps\common")) { $libPaths.Add((Join-Path $sr "steamapps\common")) }
+        & $addLib (Join-Path $sr "steamapps\common")
         $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
-        if (Test-Path $vdf) {
-            $txt = Get-Content $vdf -Raw -ErrorAction SilentlyContinue
+        if ([System.IO.File]::Exists($vdf)) {
+            $txt = Get-Content -LiteralPath $vdf -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             foreach ($m in [regex]::Matches($txt, '"path"\s+"([^"]+)"')) {
-                $lp = $m.Groups[1].Value.Replace("\\", "\")
-                $common = Join-Path $lp "steamapps\common"
-                if ((Test-Path $common) -and !($libPaths -contains $common)) { $libPaths.Add($common) }
+                & $addLib (Join-Path ($m.Groups[1].Value.Replace("\\", "\")) "steamapps\common")
             }
         }
     }
-    # 3) Epic Games manifests
-    $epicManifestDir = "C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
-    if (Test-Path $epicManifestDir) {
-        foreach ($mf in (Get-ChildItem $epicManifestDir -Filter "*.item" -File -ErrorAction SilentlyContinue)) {
+    # 3) Epic Games (EGL v2 installations.jsonl + EGL v1 Manifests + LauncherInstalled.dat + Heroic/Legendary + Fallback)
+    $egl2Jsonl = Join-Path $env:LOCALAPPDATA "com.epicgames.eglv2\installations.jsonl"
+    if ([System.IO.File]::Exists($egl2Jsonl)) {
+        try {
+            $act = @{}
+            foreach ($ln in [System.IO.File]::ReadLines($egl2Jsonl, [System.Text.Encoding]::UTF8)) {
+                if (!$ln -or !$ln.Trim().StartsWith('{')) { continue }
+                try {
+                    $ev = $ln | ConvertFrom-Json
+                    if ($ev -and $ev.installationId) {
+                        if ($ev.deleted -eq $true) { $act.Remove($ev.installationId) } elseif ($ev.dir) { $act[$ev.installationId] = $ev.dir }
+                    }
+                } catch {}
+            }
+            foreach ($d in $act.Values) { & $addLib $d }
+        } catch {}
+    }
+    $epicManifestDir = Join-Path $env:ProgramData "Epic\EpicGamesLauncher\Data\Manifests"
+    if ([System.IO.Directory]::Exists($epicManifestDir)) {
+        foreach ($mf in (Get-ChildItem -LiteralPath $epicManifestDir -Filter "*.item" -File -ErrorAction SilentlyContinue)) {
             try {
-                $obj = Get-Content $mf.FullName -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-                if ($obj -and $obj.InstallLocation -and (Test-Path $obj.InstallLocation) -and !($libPaths -contains $obj.InstallLocation)) {
-                    $libPaths.Add($obj.InstallLocation)
-                }
+                $obj = Get-Content -LiteralPath $mf.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+                if ($obj -and $obj.InstallLocation -and ($obj.bIsIncompleteInstall -ne $true)) { & $addLib ([string]$obj.InstallLocation) }
             } catch {}
         }
     }
-    # 4) GOG Galaxy registry
+    $epicDat = Join-Path $env:ProgramData "Epic\UnrealEngineLauncher\LauncherInstalled.dat"
+    if ([System.IO.File]::Exists($epicDat)) {
+        try {
+            $edObj = Get-Content -LiteralPath $epicDat -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($edObj -and $edObj.InstallationList) { foreach ($it in $edObj.InstallationList) { if ($it.InstallLocation) { & $addLib ([string]$it.InstallLocation) } } }
+        } catch {}
+    }
+    & $addLib (Join-Path $env:USERPROFILE "Epic Games")
+    # 4) GOG Galaxy & offline GOG
     foreach ($gogKey in @("HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games", "HKLM:\SOFTWARE\GOG.com\Games")) {
         if (Test-Path $gogKey) {
             foreach ($sub in (Get-ChildItem $gogKey -ErrorAction SilentlyContinue)) {
                 try {
-                    $gp = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).path
-                    if ($gp -and (Test-Path $gp) -and !($libPaths -contains $gp)) { $libPaths.Add($gp) }
+                    $pr = Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue
+                    $gp = if ($pr.path) { [string]$pr.path } elseif ($pr.workingDir) { [string]$pr.workingDir } else { "" }
+                    if ($gp) { & $addLib $gp }
                 } catch {}
             }
         }
     }
-    # 5) Explicit XboxGames folders only
-    foreach ($xb in @("C:\XboxGames", "D:\XboxGames", "E:\XboxGames")) {
-        if ((Test-Path $xb) -and !($libPaths -contains $xb)) { $libPaths.Add($xb) }
+    # 5) Xbox (.GamingRoot + XboxGames) & Repacks / Custom across all fixed drives
+    foreach ($drv in $fixedDrives) {
+        $gr = Join-Path $drv ".GamingRoot"
+        if ([System.IO.File]::Exists($gr)) {
+            try {
+                $b = [System.IO.File]::ReadAllBytes($gr)
+                if ($b.Length -gt 8) {
+                    $rel = [System.Text.Encoding]::Unicode.GetString($b, 8, $b.Length - 8).Trim([char]0, ' ', '\', '/')
+                    if ($rel) { & $addLib (Join-Path $drv $rel) }
+                }
+            } catch {}
+        }
+        foreach ($sub in @("XboxGames", "Epic Games", "GOG Games", "Games", "Oyunlar", "Program Files (x86)\DODI-Repacks", "DODI-Repacks", "Program Files (x86)\FitGirl Repacks", "FitGirl Repacks")) {
+            & $addLib (Join-Path $drv $sub)
+        }
     }
     foreach ($commonDir in $libPaths) {
-        $found = Find-OfficialFsr402InDir $commonDir 3
+        $found = Find-OfficialFsr402InDir $commonDir 5
         if ($found) { return $found }
     }
 

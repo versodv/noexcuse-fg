@@ -4,3 +4,63 @@ EXPORTS
     ffxDestroyContext
     ffxDispatch
     ffxQuery
+
+    ; version.dll Zero-Touch proxy forwarders (17)
+    GetFileVersionInfoA=Proxy_GetFileVersionInfoA
+    GetFileVersionInfoByHandle=Proxy_GetFileVersionInfoByHandle
+    GetFileVersionInfoExA=Proxy_GetFileVersionInfoExA
+    GetFileVersionInfoExW=Proxy_GetFileVersionInfoExW
+    GetFileVersionInfoSizeA=Proxy_GetFileVersionInfoSizeA
+    GetFileVersionInfoSizeExA=Proxy_GetFileVersionInfoSizeExA
+    GetFileVersionInfoSizeExW=Proxy_GetFileVersionInfoSizeExW
+    GetFileVersionInfoSizeW=Proxy_GetFileVersionInfoSizeW
+    GetFileVersionInfoW=Proxy_GetFileVersionInfoW
+    VerFindFileA=Proxy_VerFindFileA
+    VerFindFileW=Proxy_VerFindFileW
+    VerInstallFileA=Proxy_VerInstallFileA
+    VerInstallFileW=Proxy_VerInstallFileW
+    VerLanguageNameA=Proxy_VerLanguageNameA
+    VerLanguageNameW=Proxy_VerLanguageNameW
+    VerQueryValueA=Proxy_VerQueryValueA
+    VerQueryValueW=Proxy_VerQueryValueW
+
+    ; dxgi.dll Zero-Touch proxy forwarders (20)
+    ApplyCompatResolutionQuirking=Proxy_ApplyCompatResolutionQuirking
+    CompatString=Proxy_CompatString
+    CompatValue=Proxy_CompatValue
+    CreateDXGIFactory=Proxy_CreateDXGIFactory
+    CreateDXGIFactory1=Proxy_CreateDXGIFactory1
+    CreateDXGIFactory2=Proxy_CreateDXGIFactory2
+    DXGID3D10CreateDevice=Proxy_DXGID3D10CreateDevice
+    DXGID3D10CreateLayeredDevice=Proxy_DXGID3D10CreateLayeredDevice
+    DXGID3D10GetLayeredDeviceSize=Proxy_DXGID3D10GetLayeredDeviceSize
+    DXGID3D10RegisterLayers=Proxy_DXGID3D10RegisterLayers
+    DXGIDeclareAdapterRemovalSupport=Proxy_DXGIDeclareAdapterRemovalSupport
+    DXGIDisableVBlankVirtualization=Proxy_DXGIDisableVBlankVirtualization
+    DXGIDumpJournal=Proxy_DXGIDumpJournal
+    DXGIGetDebugInterface1=Proxy_DXGIGetDebugInterface1
+    DXGIReportAdapterConfiguration=Proxy_DXGIReportAdapterConfiguration
+    PIXBeginCapture=Proxy_PIXBeginCapture
+    PIXEndCapture=Proxy_PIXEndCapture
+    PIXGetCaptureState=Proxy_PIXGetCaptureState
+    SetAppCompatStringPointer=Proxy_SetAppCompatStringPointer
+    UpdateHMDEmulationStatus=Proxy_UpdateHMDEmulationStatus
+
+    ; d3d12.dll Zero-Touch proxy forwarders (17 + shared SetAppCompatStringPointer)
+    D3D12CoreCreateLayeredDevice=Proxy_D3D12CoreCreateLayeredDevice
+    D3D12CoreGetLayeredDeviceSize=Proxy_D3D12CoreGetLayeredDeviceSize
+    D3D12CoreRegisterLayers=Proxy_D3D12CoreRegisterLayers
+    D3D12CreateDevice=Proxy_D3D12CreateDevice
+    D3D12CreateRootSignatureDeserializer=Proxy_D3D12CreateRootSignatureDeserializer
+    D3D12CreateVersionedRootSignatureDeserializer=Proxy_D3D12CreateVersionedRootSignatureDeserializer
+    D3D12DeviceRemovedExtendedData=Proxy_D3D12DeviceRemovedExtendedData
+    D3D12EnableExperimentalFeatures=Proxy_D3D12EnableExperimentalFeatures
+    D3D12GetDebugInterface=Proxy_D3D12GetDebugInterface
+    D3D12GetInterface=Proxy_D3D12GetInterface
+    D3D12PIXEventsReplaceBlock=Proxy_D3D12PIXEventsReplaceBlock
+    D3D12PIXGetThreadInfo=Proxy_D3D12PIXGetThreadInfo
+    D3D12PIXNotifyWakeFromFenceSignal=Proxy_D3D12PIXNotifyWakeFromFenceSignal
+    D3D12PIXReportCounter=Proxy_D3D12PIXReportCounter
+    D3D12SerializeRootSignature=Proxy_D3D12SerializeRootSignature
+    D3D12SerializeVersionedRootSignature=Proxy_D3D12SerializeVersionedRootSignature
+    GetBehaviorValue=Proxy_GetBehaviorValue

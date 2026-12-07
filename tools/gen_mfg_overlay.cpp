@@ -159,7 +159,12 @@ bool sampleGlyph(uint ch, uint gx, uint gy) {
 
 float3 encodeOutput(float3 srgbCol) {
     if (transferMode == 1u) {
-        float3 lin = pow(max(srgbCol, 0.0f), 2.2f) * (180.0f / 10000.0f);
+        float3 rec709 = pow(max(srgbCol, 0.0f), 2.2f);
+        float3 rec2020 = float3(
+            0.627404f * rec709.r + 0.329283f * rec709.g + 0.043313f * rec709.b,
+            0.069097f * rec709.r + 0.919540f * rec709.g + 0.011362f * rec709.b,
+            0.016391f * rec709.r + 0.088013f * rec709.g + 0.895595f * rec709.b);
+        float3 lin = max(rec2020, 0.0f) * (180.0f / 10000.0f);
         float3 y = pow(max(lin, 0.0f), 0.1593017578125f);
         const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
         return pow((c1 + c2 * y) / (1.0f + c3 * y), 78.84375f);
@@ -181,7 +186,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (themeId != 0u) {
         float4 ui = g_uiTex.Load(int3(tid.xy, 0));
         if (ui.a > 0.001f) {
-            float3 outModern = lerp(dst.rgb, encodeOutput(ui.rgb), ui.a);
+            float3 baseBg = (transferMode == 2u) ? min(max(dst.rgb, 0.0f), 2.5f) : dst.rgb;
+            float3 outModern = lerp(baseBg, encodeOutput(ui.rgb), ui.a);
             g_patch[tid.xy] = float4(outModern, dst.a);
         }
         return;
@@ -322,7 +328,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    float3 outRgb = lerp(dst.rgb, encodeOutput(cardCol), cardAlpha);
+    float3 baseBgC = (transferMode == 2u) ? min(max(dst.rgb, 0.0f), 2.5f) : dst.rgb;
+    float3 outRgb = lerp(baseBgC, encodeOutput(cardCol), cardAlpha);
 
     uint rowIdx = 99u;
     uint rowY0 = 0u;

@@ -257,6 +257,17 @@ private:
             const uint8_t vk = (uint8_t)(wParam & 0xFFu);
             if (vk == menuVk) return 0;
         }
+        if (msg == WM_INPUT) {
+            alignas(8) uint8_t buf[128];
+            UINT sz = sizeof(buf);
+            if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+                const RAWINPUT* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                if (raw->header.dwType == RIM_TYPEKEYBOARD &&
+                    ((uint8_t)(raw->data.keyboard.VKey & 0xFFu) == menuVk)) {
+                    return callDef();
+                }
+            }
+        }
 
         // Fast pass-through path when menu is closed: only drain any orphan arrow key-ups.
         if (!blocking) {
@@ -864,6 +875,19 @@ public:
                                 m_selectedRow = 0;
                                 if (cfg.selectedMode != mClick) { cfg.selectedMode = mClick; changed = true; }
                             }
+                        } else if (ly >= 62 && ly < 86) {
+                            commitTyping(changed);
+                            m_selectedRow = 1;
+                            if (cfg.vrrMode == VRR_AUTO)      cfg.vrrMode = VRR_OFF;
+                            else if (cfg.vrrMode == VRR_OFF)  cfg.vrrMode = VRR_MANUAL;
+                            else                              cfg.vrrMode = VRR_AUTO;
+                            if (cfg.vrrMode == VRR_MANUAL && cfg.vrrManualHz < 30 && detectedMonHz >= 30) cfg.vrrManualHz = detectedMonHz;
+                            changed = true;
+                        } else if (ly >= 88 && ly < 112) {
+                            commitTyping(changed);
+                            m_selectedRow = 2;
+                            cfg.dfgAuto = !cfg.dfgAuto;
+                            changed = true;
                         } else if (canLiveScale && ly >= 114 && ly < 138) {
                             int rClick = -1;
                             if      (lx >=  82 && lx < 160) rClick = 0;
@@ -1667,7 +1691,7 @@ private:
         rsd.pParameters = params;
         ID3DBlob* sigBlob = nullptr;
         ID3DBlob* errBlob = nullptr;
-        if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) {
+        if (FAILED(zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) {
             if (errBlob) errBlob->Release();
             m_initFailTick = GetTickCount64();
             releaseGpu(); return false;

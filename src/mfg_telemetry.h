@@ -114,7 +114,7 @@ struct ModeStats {
     }
 
     void addBase(float dtMs, float cpuMs, float gpuUtilPct, float mlfgGpuMs, float vrrWaitMs, uint32_t vramMB, uint32_t sharedMB) {
-        if (!std::isfinite(dtMs) || dtMs <= 0.25f || dtMs >= 500.0f) return;
+        if (!std::isfinite(dtMs) || dtMs <= 0.25f || dtMs >= 2000.0f) return;
         if (baseDtMs.capacity() == 0) baseDtMs.reserve(4096);
         totalBaseFrames++;
         sumBaseDtMs += dtMs;
@@ -137,7 +137,7 @@ struct ModeStats {
     }
 
     void addOut(float outMs) {
-        if (!std::isfinite(outMs) || outMs <= 0.25f || outMs >= 250.0f) {
+        if (!std::isfinite(outMs) || outMs <= 0.25f || outMs >= 2000.0f) {
             prevOutDtMs = 0.0f;
             return;
         }
@@ -195,7 +195,7 @@ struct RecentOutSample {
 
 struct GraphicsProfile {
     // System info
-    std::string versionStr = "1.5.5.6";
+    std::string versionStr = "1.5.5.7";
     std::string exeName;
     std::string exePath;
     std::string gameDir;
@@ -476,7 +476,7 @@ public:
 
     void init(
         TeleLogFn logFn, const std::string& dllDir, const std::string& localDir, const std::string& exePath,
-        const char* version = "1.5.5.6", bool enableTele = true, bool enableGpuTs = true,
+        const char* version = "1.5.5.7", bool enableTele = true, bool enableGpuTs = true,
         const std::string& cfgIniPath = "")
     {
         telemetryEnabled.store(enableTele, std::memory_order_release);
@@ -531,7 +531,7 @@ public:
         IDXGIAdapter3* newAd3 = nullptr;
 
         IDXGIFactory4* fac = nullptr;
-        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+        if (SUCCEEDED(zero_touch::dynCreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
             IDXGIAdapter1* ad1 = nullptr;
             if (SUCCEEDED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&ad1))) && ad1) {
                 DXGI_ADAPTER_DESC1 desc{};
@@ -739,7 +739,7 @@ public:
                 if (e.benchRec) {
                     manualScaleBuckets[sc][e.bucket].addOut(e.outDtMs);
                 }
-                if (e.outDtMs > 0.25f && e.outDtMs < 250.0f) {
+                if (e.outDtMs > 0.25f && e.outDtMs < 2000.0f) {
                     float jit = (recentPrevOutDtMs > 0.25f) ? fabsf(e.outDtMs - recentPrevOutDtMs) : 0.0f;
                     recentPrevOutDtMs = e.outDtMs;
                     recentOut.push_back({ e.tickMs, e.outDtMs, jit });
@@ -941,6 +941,9 @@ public:
             }
             return 0;
         };
+        HMODULE pinnedMod = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)(void*)&bucketName, &pinnedMod);
         HANDLE hTh = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
         if (hTh) {
             CloseHandle(hTh);
@@ -1195,6 +1198,9 @@ public:
             return 0;
         };
 
+        HMODULE pinnedMod = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)(void*)&bucketName, &pinnedMod);
         HANDLE hTh = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
         if (!hTh) {
             collectLogState.store(3, std::memory_order_release);
@@ -1806,6 +1812,9 @@ private:
             delete p;
             return 0;
         };
+        HMODULE pinnedMod = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)(void*)&bucketName, &pinnedMod);
         HANDLE hTh = CreateThread(nullptr, 0, worker, pl, 0, nullptr);
         if (hTh) {
             CloseHandle(hTh);

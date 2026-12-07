@@ -215,11 +215,11 @@ $PreGameDir = ""
 $PreTargetDir = ""
 if ($GameDir) {
     $PreGameDir = $GameDir.Trim('"').Trim()
-    if ($PreGameDir -and (Test-Path $PreGameDir -PathType Leaf)) {
+    if ($PreGameDir -and (Test-Path -LiteralPath $PreGameDir -PathType Leaf)) {
         $PreGameDir = Split-Path $PreGameDir -Parent
     }
-    if ($PreGameDir -and (Test-Path $PreGameDir -PathType Container)) {
-        $PreGameDir = (Resolve-Path $PreGameDir).Path
+    if ($PreGameDir -and (Test-Path -LiteralPath $PreGameDir -PathType Container)) {
+        $PreGameDir = (Resolve-Path -LiteralPath $PreGameDir).Path
     } else {
         $PreGameDir = ""
     }
@@ -227,8 +227,8 @@ if ($GameDir) {
 
 # Helper: check if a DLL is our own wrapper (by ProductName/FileDescription or size < 15 MB)
 function Test-IsOurWrapper([string]$DllPath) {
-    if (!(Test-Path $DllPath -PathType Leaf)) { return $false }
-    $len = (Get-Item $DllPath).Length
+    if (!$DllPath -or ![System.IO.File]::Exists($DllPath)) { return $false }
+    $len = ([System.IO.FileInfo]::new($DllPath)).Length
     if ($len -lt 15MB) {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
         if ($fvi.FileDescription -like "*NoExcuse*" -or $fvi.ProductName -like "*NoExcuse*" -or $fvi.FileDescription -like "*RDNA*" -or $fvi.ProductName -like "*RDNA*" -or $fvi.OriginalFilename -like "*mlfg*" -or $fvi.LegalCopyright -like "*Zero Derived*" -or $fvi.LegalCopyright -like "*versodv*") {
@@ -239,22 +239,40 @@ function Test-IsOurWrapper([string]$DllPath) {
 }
 
 function Test-OfficialFsr402Dll([string]$DllPath) {
-    if (!(Test-Path $DllPath -PathType Leaf)) { return $false }
-    if ((Get-Item $DllPath).Length -lt 15MB) { return $false }
+    if (!$DllPath -or ![System.IO.File]::Exists($DllPath)) { return $false }
+    if (([System.IO.FileInfo]::new($DllPath)).Length -lt 15MB) { return $false }
     if (Test-IsOurWrapper $DllPath) { return $false }
     $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DllPath)
     return ($fvi.FileVersion -like "4.0.2.*")
 }
 
-function Find-OfficialFsr402InUserDownloads() {
-    foreach ($uDir in @((Join-Path $env:USERPROFILE "Downloads"), (Join-Path $env:USERPROFILE "Desktop"))) {
-        if (!(Test-Path $uDir)) { continue }
-        $hits = Get-ChildItem $uDir -Recurse -Depth 2 -File -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Length -gt 15MB) -and ($_.Name -match "(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$") }
-        foreach ($h in $hits) {
-            if (Test-OfficialFsr402Dll $h.FullName) { return $h.FullName }
+function Get-UserDownloadsPath() {
+    $dirs = [System.Collections.Generic.List[string]]::new()
+    try {
+        $sf = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" -ErrorAction SilentlyContinue
+        $regDl = $sf.'{374DE290-123F-4565-9164-39C4925E467B}'
+        if ($regDl) {
+            $exp = [Environment]::ExpandEnvironmentVariables($regDl).TrimEnd('\')
+            if ($exp -and [System.IO.Directory]::Exists($exp)) { $dirs.Add($exp) }
         }
-        $zips = Get-ChildItem $uDir -File -Filter "*.zip" -ErrorAction SilentlyContinue |
+    } catch {}
+    $defDl = (Join-Path $env:USERPROFILE "Downloads").TrimEnd('\')
+    if ([System.IO.Directory]::Exists($defDl) -and !($dirs -contains $defDl)) { $dirs.Add($defDl) }
+    return $dirs
+}
+
+function Find-OfficialFsr402InUserDownloads() {
+    $uDirs = [System.Collections.Generic.List[string]]::new()
+    foreach ($dl in (Get-UserDownloadsPath)) { if (!($uDirs -contains $dl)) { $uDirs.Add($dl) } }
+    $desk = (Join-Path $env:USERPROFILE "Desktop").TrimEnd('\')
+    if ([System.IO.Directory]::Exists($desk) -and !($uDirs -contains $desk)) { $uDirs.Add($desk) }
+    foreach ($uDir in $uDirs) {
+        if (![System.IO.Directory]::Exists($uDir)) { continue }
+        $hits = Find-FsrDllsSafe $uDir 4 '(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$' $true
+        foreach ($h in $hits) {
+            if (Test-OfficialFsr402Dll $h) { return $h }
+        }
+        $zips = Get-ChildItem -LiteralPath $uDir -File -Filter "*.zip" -ErrorAction SilentlyContinue |
             Where-Object { ($_.Length -gt 15MB) -and ($_.Name -match "(?i)(fidelityfx|fsr|amd|ffx|mlfg)") } |
             Sort-Object LastWriteTime -Descending | Select-Object -First 8
         foreach ($z in $zips) {
@@ -268,126 +286,664 @@ function Find-OfficialFsr402InUserDownloads() {
     return ""
 }
 
-function Get-KnownGameLibraryRoots() {
-    $roots = [System.Collections.Generic.List[string]]::new()
-    $steamRoots = [System.Collections.Generic.List[string]]::new()
-    try {
-        $regSteam = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
-        if ($regSteam) { $steamRoots.Add($regSteam.Replace("/", "\")) }
-    } catch {}
-    foreach ($defSteam in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
-        if ((Test-Path $defSteam) -and !($steamRoots -contains $defSteam)) { $steamRoots.Add($defSteam) }
+function Test-RxInv([string]$Text, [string]$Pattern) {
+    if (!$Text) { return $false }
+    return [System.Text.RegularExpressions.Regex]::IsMatch(
+        $Text,
+        $Pattern,
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    )
+}
+
+function Test-IsExcludedScanPath([string]$Path) {
+    if (!$Path) { return $true }
+    if (Test-RxInv $Path '\\(yedek|belgeler|\$recycle\.bin|system volume information|windows|appdata|programdata|common files|windowsapps)(\\|$)') { return $true }
+    if (Test-RxInv $Path '\\(tools|redmod|_original[^\\]*|original[\s_-]*files|clean[\s_-]*files|nodvd|crack|cracks|backup|backups|redist|_commonredist|directx|vcredist|prereq|prereqs|installers|crashpad|crashreporter|support|sdk|fidelityfx-sdk[^\\]*|noexcuse-fg[^\\]*|rdna3-rdna2-fsr[^\\]*|rdna3-mlfg|\.egstore|\.git|node_modules)(\\|$)') { return $true }
+    return $false
+}
+
+function Test-IsPrunedSubdirName([string]$LeafName, [bool]$AllowNoExcuseSkip = $true) {
+    if (!$LeafName) { return $true }
+    if (Test-RxInv $LeafName '^(yedek|belgeler|\$recycle\.bin|system volume information|windows|appdata|programdata|common files|tools|redmod|_original.*|original[\s_-]*files|clean[\s_-]*files|nodvd|crack|cracks|backup|backups|redist|_commonredist|directx|vcredist|prereq|prereqs|installers|crashpad|crashreporter|support|sdk|fidelityfx-sdk.*|\.egstore|\.git|node_modules|paks|movies|videos|audio|sound|sounds|localization|locales|saved|logs|shadercache|shader_cache|temp|tmp|cache|webcache|browsercache)$') {
+        return $true
     }
-    foreach ($sr in $steamRoots) {
-        $c0 = Join-Path $sr "steamapps\common"
-        if ((Test-Path $c0) -and !($roots -contains $c0)) { $roots.Add($c0) }
-        $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
-        if (Test-Path $vdf) {
-            $txt = Get-Content $vdf -Raw -ErrorAction SilentlyContinue
-            foreach ($m in [regex]::Matches($txt, '"path"\s+"([^"]+)"')) {
-                $common = Join-Path ($m.Groups[1].Value.Replace("\\", "\")) "steamapps\common"
-                if ((Test-Path $common) -and !($roots -contains $common)) { $roots.Add($common) }
+    if ($AllowNoExcuseSkip -and (Test-RxInv $LeafName '^(noexcuse-fg|rdna3-rdna2-fsr|rdna3-mlfg)')) {
+        return $true
+    }
+    return $false
+}
+
+function Find-FsrDllsSafe([string]$RootDir, [int]$MaxDepth = 6, [string]$NameRegex = '^amd_fidelityfx_(framegeneration_|loader_)?dx12\.dll$', [bool]$AllowToolsSkip = $true) {
+    $results = [System.Collections.Generic.List[string]]::new()
+    if (!$RootDir) { return $results }
+    $normRoot = $RootDir.Replace('/', '\').TrimEnd('\')
+    if ($normRoot -match '^[A-Za-z]:$') { return $results } # Never blindly scan a drive root!
+    if (![System.IO.Directory]::Exists($normRoot)) { return $results }
+    if (Test-IsExcludedScanPath $normRoot) { return $results }
+
+    $q = [System.Collections.Generic.Queue[object]]::new()
+    $q.Enqueue([pscustomobject]@{ Path = $normRoot; Depth = 0 })
+    while ($q.Count -gt 0) {
+        $cur = $q.Dequeue()
+        $dPath = $cur.Path
+        $depth = $cur.Depth
+        try {
+            foreach ($f in [System.IO.Directory]::EnumerateFiles($dPath, "*.*", [System.IO.SearchOption]::TopDirectoryOnly)) {
+                $fn = [System.IO.Path]::GetFileName($f)
+                if (Test-RxInv $fn $NameRegex) {
+                    $results.Add($f)
+                }
             }
-        }
-    }
-    $epicManifestDir = "C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
-    if (Test-Path $epicManifestDir) {
-        foreach ($mf in (Get-ChildItem $epicManifestDir -Filter "*.item" -File -ErrorAction SilentlyContinue)) {
+        } catch {}
+        if ($depth -lt $MaxDepth) {
             try {
-                $obj = Get-Content $mf.FullName -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-                if ($obj -and $obj.InstallLocation -and (Test-Path $obj.InstallLocation) -and !($roots -contains $obj.InstallLocation)) {
-                    $roots.Add($obj.InstallLocation)
+                foreach ($sub in [System.IO.Directory]::EnumerateDirectories($dPath)) {
+                    $leaf = [System.IO.Path]::GetFileName($sub)
+                    if (Test-IsPrunedSubdirName $leaf $AllowToolsSkip) { continue }
+                    # Avoid reparse points/junction loops
+                    try {
+                        $attr = [System.IO.File]::GetAttributes($sub)
+                        if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    } catch {}
+                    $q.Enqueue([pscustomobject]@{ Path = $sub; Depth = ($depth + 1) })
                 }
             } catch {}
         }
     }
+    return $results
+}
+
+function Normalize-GameDirPath([string]$Path) {
+    if (!$Path) { return "" }
+    $p = $Path.Trim().Trim('"').Replace('/', '\')
+    if ($p.StartsWith('\\?\')) { $p = $p.Substring(4) }
+    $p = $p.TrimEnd('\')
+    if ($p -match '^[A-Za-z]:$') { return "" }
+    return $p
+}
+
+$script:LibStopPattern = '^(steamapps|common|epic games|xboxgames|gog games|games|oyunlar|oyun|pc games|dodi|dodi-repacks|dodi games|fitgirl|fitgirl repacks|repacks|crack|cracked games|downloads|desktop|program files|program files \(x86\)|users|ea games|origin games|ubisoft game launcher|p2p|elamigos|portable games)$'
+
+function Step-UpToGameRoot([string]$DirPath) {
+    $d = Normalize-GameDirPath $DirPath
+    if (!$d) { return "" }
+    for ($u = 0; $u -lt 5; $u++) {
+        $leaf = [System.IO.Path]::GetFileName($d)
+        $par  = [System.IO.Path]::GetDirectoryName($d)
+        if (!$par -or ($par -match '^[A-Za-z]:\\?$')) { break }
+        $parLeaf = [System.IO.Path]::GetFileName($par)
+        if (Test-RxInv $parLeaf $script:LibStopPattern) { break }
+        if (Test-RxInv $leaf '^(bin|bin64|x64|x86_64|x64_dx12|dx12|win64|win_x64|win_x64_dx12|win64_shipping|binaries|engine|shipping|content|retail|plugins|marketplace|runtime|thirdparty|amd|fsr|fsr3|fsr4|fidelityfx|ffx|windowsnoeditor|game|pc|release|build|dist)$') {
+            $wasBinaries = Test-RxInv $leaf '^binaries$'
+            $d = $par
+            # Unreal Engine layout: <GameRoot>\Engine + <GameRoot>\<SubProject>\Binaries\Win64
+            if ($wasBinaries) {
+                $ueParent = [System.IO.Path]::GetDirectoryName($d)
+                if ($ueParent -and ($ueParent -notmatch '^[A-Za-z]:\\?$') -and ([System.IO.Directory]::Exists((Join-Path $ueParent "Engine")))) {
+                    $ueParentLeaf = [System.IO.Path]::GetFileName($ueParent)
+                    if (!(Test-RxInv $ueParentLeaf $script:LibStopPattern)) { $d = $ueParent }
+                }
+            }
+        } else { break }
+    }
+    return $d
+}
+
+function Get-XboxGamingRootPath([string]$DriveRoot) {
+    $gr = Join-Path $DriveRoot ".GamingRoot"
+    if (![System.IO.File]::Exists($gr)) { return "" }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($gr)
+        if ($bytes.Length -le 8) { return "" }
+        $rel = [System.Text.Encoding]::Unicode.GetString($bytes, 8, $bytes.Length - 8).Trim([char]0, ' ', '\', '/')
+        if (!$rel) { return "" }
+        $full = Normalize-GameDirPath (Join-Path $DriveRoot $rel)
+        if ($full -and [System.IO.Directory]::Exists($full)) { return $full }
+    } catch {}
+    return ""
+}
+
+function Get-XboxDisplayNameFromContent([string]$DirPath) {
+    $probe = $DirPath
+    for ($i = 0; $i -lt 5 -and $probe; $i++) {
+        $cfg = Join-Path $probe "MicrosoftGame.config"
+        if ([System.IO.File]::Exists($cfg)) {
+            try {
+                [xml]$xml = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                $dn = $xml.Game.ShellVisuals.DefaultDisplayName
+                if ($dn -and ($dn -notmatch '^(?i)ms-resource:')) { return $dn.Trim() }
+            } catch {}
+            $parentOfContent = [System.IO.Path]::GetDirectoryName($probe)
+            if ($parentOfContent -and ([System.IO.Path]::GetFileName($probe) -match '(?i)^content$')) {
+                return [System.IO.Path]::GetFileName($parentOfContent)
+            }
+        }
+        $probe = [System.IO.Path]::GetDirectoryName($probe)
+    }
+    return ""
+}
+
+function Get-GameDiscoveryContext() {
+    $entries = [System.Collections.Generic.List[object]]::new()
+    $seenRoots = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $metaByPath = @{} # normalized folder prefix -> @{ Name = "..."; Source = "..." }
+
+    $addRoot = {
+        param([string]$Path, [string]$Source, [int]$Depth = 6, [string]$DisplayName = "")
+        $np = Normalize-GameDirPath $Path
+        if (!$np -or ![System.IO.Directory]::Exists($np)) { return }
+        if (Test-IsExcludedScanPath $np) { return }
+        if ($DisplayName -and (!$metaByPath.ContainsKey($np) -or !$metaByPath[$np].Name)) {
+            $metaByPath[$np] = [pscustomobject]@{ Name = $DisplayName.Trim(); Source = $Source }
+        } elseif ($Source -and !$metaByPath.ContainsKey($np)) {
+            $metaByPath[$np] = [pscustomobject]@{ Name = ""; Source = $Source }
+        }
+        if ($seenRoots.Add($np)) {
+            $entries.Add([pscustomobject]@{ Path = $np; Source = $Source; Depth = $Depth })
+        }
+    }
+
+    $fixedDrives = @()
+    try {
+        $fixedDrives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name })
+    } catch {
+        $fixedDrives = @("C:\")
+    }
+
+    # 1) STEAM (Registry + default dirs + libraryfolders.vdf + appmanifest_*.acf clean names)
+    $steamRoots = [System.Collections.Generic.List[string]]::new()
+    foreach ($sk in @(
+        @{ Key = "HKCU:\Software\Valve\Steam"; Val = "SteamPath" },
+        @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"; Val = "InstallPath" },
+        @{ Key = "HKLM:\SOFTWARE\Valve\Steam"; Val = "InstallPath" }
+    )) {
+        try {
+            $sv = (Get-ItemProperty $sk.Key -ErrorAction SilentlyContinue).($sk.Val)
+            $nsv = Normalize-GameDirPath $sv
+            if ($nsv -and [System.IO.Directory]::Exists($nsv) -and !($steamRoots -contains $nsv)) { $steamRoots.Add($nsv) }
+        } catch {}
+    }
+    foreach ($defSteam in @("C:\Program Files (x86)\Steam", "C:\Program Files\Steam")) {
+        if ([System.IO.Directory]::Exists($defSteam) -and !($steamRoots -contains $defSteam)) { $steamRoots.Add($defSteam) }
+    }
+    $steamLibs = [System.Collections.Generic.List[string]]::new()
+    foreach ($sr in $steamRoots) {
+        if (!($steamLibs -contains $sr)) { $steamLibs.Add($sr) }
+        $vdf = Join-Path $sr "steamapps\libraryfolders.vdf"
+        if ([System.IO.File]::Exists($vdf)) {
+            $txt = Get-Content -LiteralPath $vdf -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            foreach ($m in [regex]::Matches($txt, '"path"\s+"([^"]+)"')) {
+                $lp = Normalize-GameDirPath ($m.Groups[1].Value.Replace("\\", "\"))
+                if ($lp -and [System.IO.Directory]::Exists($lp) -and !($steamLibs -contains $lp)) { $steamLibs.Add($lp) }
+            }
+            foreach ($m in [regex]::Matches($txt, '"\d+"\s+"([A-Za-z]:\\\\[^"]+)"')) {
+                $lp = Normalize-GameDirPath ($m.Groups[1].Value.Replace("\\", "\"))
+                if ($lp -and [System.IO.Directory]::Exists($lp) -and !($steamLibs -contains $lp)) { $steamLibs.Add($lp) }
+            }
+        }
+    }
+    foreach ($sl in $steamLibs) {
+        $sa = Join-Path $sl "steamapps"
+        $common = Join-Path $sa "common"
+        if ([System.IO.Directory]::Exists($sa)) {
+            foreach ($acf in (Get-ChildItem -LiteralPath $sa -Filter "appmanifest_*.acf" -File -ErrorAction SilentlyContinue)) {
+                try {
+                    $at = Get-Content -LiteralPath $acf.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                    $nm = if ($at -match '"name"\s+"([^"]+)"') { $matches[1] } else { "" }
+                    $id = if ($at -match '"installdir"\s+"([^"]+)"') { $matches[1] } else { "" }
+                    if ($nm -and $id) {
+                        $gd = Normalize-GameDirPath (Join-Path $common $id)
+                        if ($gd -and [System.IO.Directory]::Exists($gd)) {
+                            $metaByPath[$gd] = [pscustomobject]@{ Name = $nm; Source = "Steam" }
+                        }
+                    }
+                } catch {}
+            }
+        }
+        & $addRoot $common "Steam" 6 ""
+    }
+
+    # 2) EPIC GAMES (EGL v2 installations.jsonl + EGL v1 Manifests + Registry + LauncherInstalled.dat + Heroic/Legendary + Fallback)
+    $egl2Dir = Join-Path $env:LOCALAPPDATA "com.epicgames.eglv2"
+    $egl2Jsonl = Join-Path $egl2Dir "installations.jsonl"
+    if ([System.IO.File]::Exists($egl2Jsonl)) {
+        try {
+            $activeEgl2 = @{}
+            foreach ($line in [System.IO.File]::ReadLines($egl2Jsonl, [System.Text.Encoding]::UTF8)) {
+                if (!$line -or !$line.Trim().StartsWith('{')) { continue }
+                try {
+                    $ev = $line | ConvertFrom-Json
+                    if (!$ev -or !$ev.installationId) { continue }
+                    if ($ev.deleted -eq $true) {
+                        $activeEgl2.Remove($ev.installationId)
+                    } elseif ($ev.dir) {
+                        $activeEgl2[$ev.installationId] = $ev
+                    }
+                } catch {}
+            }
+            foreach ($ev in $activeEgl2.Values) {
+                if ($ev.dir) { & $addRoot $ev.dir "Epic" 7 "" }
+            }
+        } catch {}
+    }
+    $egl2Set = Join-Path $egl2Dir "settings\app-settings.json"
+    if ([System.IO.File]::Exists($egl2Set)) {
+        try {
+            $es = Get-Content -LiteralPath $egl2Set -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($es -and $es.defaultInstallDir) { & $addRoot $es.defaultInstallDir "Epic" 6 "" }
+        } catch {}
+    }
+    $epicManifestDirs = [System.Collections.Generic.List[string]]::new()
+    $pdEpic = Join-Path $env:ProgramData "Epic\EpicGamesLauncher\Data\Manifests"
+    if ([System.IO.Directory]::Exists($pdEpic)) { $epicManifestDirs.Add($pdEpic) }
+    foreach ($ek in @("HKLM:\SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher", "HKLM:\SOFTWARE\Epic Games\EpicGamesLauncher")) {
+        try {
+            $adp = (Get-ItemProperty $ek -ErrorAction SilentlyContinue).AppDataPath
+            if ($adp) {
+                $md = Normalize-GameDirPath (Join-Path $adp "Manifests")
+                if ($md -and [System.IO.Directory]::Exists($md) -and !($epicManifestDirs -contains $md)) { $epicManifestDirs.Add($md) }
+            }
+        } catch {}
+    }
+    foreach ($emd in $epicManifestDirs) {
+        foreach ($mf in (Get-ChildItem -LiteralPath $emd -Filter "*.item" -File -ErrorAction SilentlyContinue)) {
+            try {
+                $obj = Get-Content -LiteralPath $mf.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+                if (!$obj -or !$obj.InstallLocation) { continue }
+                if ($obj.bIsIncompleteInstall -eq $true) { continue }
+                if ($obj.AppCategories -and ($obj.AppCategories -contains "engines") -and !($obj.AppCategories -contains "games")) { continue }
+                $dn = if ($obj.DisplayName) { [string]$obj.DisplayName } else { "" }
+                & $addRoot ([string]$obj.InstallLocation) "Epic" 7 $dn
+            } catch {}
+        }
+    }
+    $epicDat = Join-Path $env:ProgramData "Epic\UnrealEngineLauncher\LauncherInstalled.dat"
+    if ([System.IO.File]::Exists($epicDat)) {
+        try {
+            $edObj = Get-Content -LiteralPath $epicDat -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($edObj -and $edObj.InstallationList) {
+                foreach ($it in $edObj.InstallationList) {
+                    if ($it.InstallLocation -and ($it.AppName -notmatch '^UE_')) {
+                        & $addRoot ([string]$it.InstallLocation) "Epic" 7 ""
+                    }
+                }
+            }
+        } catch {}
+    }
+    foreach ($legJson in @(
+        (Join-Path $env:APPDATA "heroic\legendaryConfig\legendary\installed.json"),
+        (Join-Path $env:USERPROFILE ".config\legendary\installed.json")
+    )) {
+        if ([System.IO.File]::Exists($legJson)) {
+            try {
+                $lj = Get-Content -LiteralPath $legJson -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+                if ($lj) {
+                    foreach ($prop in $lj.PSObject.Properties) {
+                        $val = $prop.Value
+                        if ($val -and $val.install_path) {
+                            $t = if ($val.title) { [string]$val.title } else { "" }
+                            & $addRoot ([string]$val.install_path) "Epic" 7 $t
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+    & $addRoot (Join-Path $env:USERPROFILE "Epic Games") "Epic" 6 ""
+    foreach ($drv in $fixedDrives) {
+        foreach ($sub in @("Epic Games", "Program Files\Epic Games", "Program Files (x86)\Epic Games")) {
+            & $addRoot (Join-Path $drv $sub) "Epic" 6 ""
+        }
+    }
+
+    # 3) XBOX / PC GAME PASS (All Fixed Drives .GamingRoot + XboxGames + GamingServices Registry)
+    foreach ($drv in $fixedDrives) {
+        $grPath = Get-XboxGamingRootPath $drv
+        if ($grPath) { & $addRoot $grPath "Xbox" 7 "" }
+        & $addRoot (Join-Path $drv "XboxGames") "Xbox" 7 ""
+    }
+    $xbReg = "HKLM:\SOFTWARE\Microsoft\GamingServices\PackageRepository\Root"
+    if (Test-Path $xbReg) {
+        try {
+            foreach ($sub in (Get-ChildItem $xbReg -Recurse -ErrorAction SilentlyContinue)) {
+                $rp = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).Root
+                if ($rp) {
+                    $nrp = Normalize-GameDirPath $rp
+                    if ($nrp -and ($nrp -notmatch '(?i)\\WindowsApps(\\|$)') -and [System.IO.Directory]::Exists($nrp)) {
+                        & $addRoot $nrp "Xbox" 7 ""
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # 4) GOG / GOG GALAXY / HEROIC GOG / OFFLINE GOG
     foreach ($gogKey in @("HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games", "HKLM:\SOFTWARE\GOG.com\Games")) {
         if (Test-Path $gogKey) {
             foreach ($sub in (Get-ChildItem $gogKey -ErrorAction SilentlyContinue)) {
                 try {
-                    $gp = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).path
-                    if ($gp -and (Test-Path $gp) -and !($roots -contains $gp)) { $roots.Add($gp) }
+                    $pr = Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue
+                    $gp = if ($pr.path) { [string]$pr.path } elseif ($pr.workingDir) { [string]$pr.workingDir } elseif ($pr.exe) { [System.IO.Path]::GetDirectoryName([string]$pr.exe) } else { "" }
+                    $gn = if ($pr.gameName) { [string]$pr.gameName } else { "" }
+                    if ($gp) { & $addRoot $gp "GOG" 7 $gn }
                 } catch {}
             }
         }
     }
-    foreach ($xb in @("C:\XboxGames", "D:\XboxGames", "E:\XboxGames")) {
-        if ((Test-Path $xb) -and !($roots -contains $xb)) { $roots.Add($xb) }
+    $gogCfg = Join-Path $env:ProgramData "GOG.com\Galaxy\config.json"
+    if ([System.IO.File]::Exists($gogCfg)) {
+        try {
+            $gc = Get-Content -LiteralPath $gogCfg -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($gc -and $gc.libraryPath) { & $addRoot ([string]$gc.libraryPath) "GOG" 6 "" }
+        } catch {}
     }
-    return $roots
-}
+    $heroicGog = Join-Path $env:APPDATA "heroic\gog_store\installed.json"
+    if ([System.IO.File]::Exists($heroicGog)) {
+        try {
+            $hg = Get-Content -LiteralPath $heroicGog -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($hg -and $hg.installed) {
+                foreach ($it in $hg.installed) {
+                    if ($it.install_path) { & $addRoot ([string]$it.install_path) "GOG" 7 "" }
+                }
+            }
+        } catch {}
+    }
+    foreach ($drv in $fixedDrives) {
+        foreach ($sub in @("GOG Games", "Program Files (x86)\GOG Galaxy\Games", "Program Files\GOG Galaxy\Games", "Games\GOG")) {
+            & $addRoot (Join-Path $drv $sub) "GOG" 6 ""
+        }
+    }
 
-function Get-DesktopGameShortcutRoots() {
-    $dirs = [System.Collections.Generic.List[string]]::new()
+    # 5) UBISOFT / EA / ROCKSTAR
+    foreach ($ubKey in @("HKLM:\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", "HKLM:\SOFTWARE\Ubisoft\Launcher\Installs")) {
+        if (Test-Path $ubKey) {
+            foreach ($sub in (Get-ChildItem $ubKey -ErrorAction SilentlyContinue)) {
+                $up = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).InstallDir
+                if ($up) { & $addRoot ([string]$up) "Ubisoft" 6 "" }
+            }
+        }
+    }
+    foreach ($eaKey in @("HKLM:\SOFTWARE\EA Games", "HKLM:\SOFTWARE\WOW6432Node\EA Games")) {
+        if (Test-Path $eaKey) {
+            foreach ($sub in (Get-ChildItem $eaKey -ErrorAction SilentlyContinue)) {
+                $ep = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).'Install Dir'
+                if ($ep) { & $addRoot ([string]$ep) "EA" 6 "" }
+            }
+        }
+    }
+    foreach ($rkKey in @("HKLM:\SOFTWARE\WOW6432Node\Rockstar Games", "HKLM:\SOFTWARE\Rockstar Games")) {
+        if (Test-Path $rkKey) {
+            foreach ($sub in (Get-ChildItem $rkKey -ErrorAction SilentlyContinue)) {
+                $rp = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).InstallFolder
+                if ($rp) { & $addRoot ([string]$rp) "Rockstar" 6 "" }
+            }
+        }
+    }
+
+    # 6) DOWNLOADS + DODI + FITGIRL + CRACKED / CUSTOM GAME LIBRARIES (ALL FIXED DRIVES)
+    foreach ($dlDir in (Get-UserDownloadsPath)) {
+        & $addRoot $dlDir "Downloads" 5 ""
+    }
+    foreach ($drv in $fixedDrives) {
+        foreach ($pair in @(
+            @("Program Files (x86)\DODI-Repacks", "DODI"),
+            @("Program Files\DODI-Repacks", "DODI"),
+            @("DODI-Repacks", "DODI"),
+            @("DODI Games", "DODI"),
+            @("DODI", "DODI"),
+            @("Program Files (x86)\FitGirl Repacks", "FitGirl"),
+            @("Program Files\FitGirl Repacks", "FitGirl"),
+            @("FitGirl Repacks", "FitGirl"),
+            @("FitGirl", "FitGirl"),
+            @("ElAmigos", "Repack"),
+            @("Repacks", "Repack"),
+            @("Games", "Custom"),
+            @("Oyunlar", "Custom"),
+            @("Oyun", "Custom"),
+            @("PC Games", "Custom"),
+            @("Crack", "Custom"),
+            @("Cracked Games", "Custom"),
+            @("Portable Games", "Custom"),
+            @("P2P", "Custom"),
+            @("Program Files\EA Games", "EA"),
+            @("EA Games", "EA"),
+            @("Origin Games", "EA"),
+            @("Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games", "Ubisoft")
+        )) {
+            & $addRoot (Join-Path $drv $pair[0]) $pair[1] 6 ""
+        }
+    }
+
+    # 7) WINDOWS UNINSTALL REGISTRY (Catches FitGirl, DODI, ElAmigos, Codex/Rune, GOG offline in ANY folder!)
+    $nonGameVendorRx = '\\(Windows|Microsoft|Common Files|Google|Adobe|NVIDIA|AMD|Intel|ASUS|MSI|Corsair|Logitech|Razer|SteelSeries|Realtek|Git|Python|Nodejs|Docker|JetBrains|VS Code|7-Zip|WinRAR|VLC|OBS|Discord|Spotify|Telegram|Mozilla|Brave|Opera|Steam|Epic Games|GOG Galaxy|Ubisoft|Electronic Arts|Riot Vanguard|Windows Media Player|WindowsInstallationAssistant)(\\|$)'
+    foreach ($uKey in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    )) {
+        if (!(Test-Path $uKey)) { continue }
+        foreach ($sub in (Get-ChildItem $uKey -ErrorAction SilentlyContinue)) {
+            try {
+                $pr = Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue
+                $loc = Normalize-GameDirPath ([string]$pr.InstallLocation)
+                if (!$loc -and $pr.DisplayIcon) {
+                    $di = ([string]$pr.DisplayIcon).Split(',')[0].Trim().Trim('"')
+                    if ((Test-RxInv $di '\.exe$') -and [System.IO.File]::Exists($di)) {
+                        $loc = Normalize-GameDirPath ([System.IO.Path]::GetDirectoryName($di))
+                    }
+                }
+                if (!$loc -or (Test-RxInv $loc $nonGameVendorRx) -or (Test-IsExcludedScanPath $loc)) { continue }
+                # Require at least 2 path levels after drive (e.g. D:\MyGames\GameName, never C:\Program Files)
+                $segs = ($loc.TrimEnd('\') -split '\\')
+                if ($segs.Count -lt 3) { continue }
+                if (![System.IO.Directory]::Exists($loc)) { continue }
+                $dn = if ($pr.DisplayName) { ([string]$pr.DisplayName) -replace '(?i)\s*(version\s+[\d\.]+|\(build.*\))$', '' } else { "" }
+                $src = if ((Test-RxInv $loc 'dodi') -or (Test-RxInv $dn 'dodi')) { "DODI" }
+                       elseif ((Test-RxInv $loc 'fitgirl') -or (Test-RxInv $dn 'fitgirl')) { "FitGirl" }
+                       elseif (Test-RxInv $loc 'gog') { "GOG" }
+                       else { "Installed" }
+                $rootLoc = Step-UpToGameRoot $loc
+                & $addRoot $rootLoc $src 6 $dn
+            } catch {}
+        }
+    }
+
+    # 8) WINDOWS GAMECONFIGSTORE & DIRECTX GPU PREFS (Catches ANY launched DX12 game — cracked/portable/custom!)
+    if (Test-Path "HKCU:\System\GameConfigStore\Children") {
+        foreach ($sub in (Get-ChildItem "HKCU:\System\GameConfigStore\Children" -ErrorAction SilentlyContinue)) {
+            try {
+                $exe = (Get-ItemProperty $sub.PSPath -ErrorAction SilentlyContinue).MatchedExeFullPath
+                if (!$exe -or !(Test-RxInv $exe '\.exe$') -or (Test-RxInv $exe $nonGameVendorRx) -or (Test-IsExcludedScanPath $exe)) { continue }
+                if (![System.IO.File]::Exists($exe)) { continue }
+                $gRoot = Step-UpToGameRoot ([System.IO.Path]::GetDirectoryName($exe))
+                if ($gRoot -and !(Test-RxInv $gRoot $nonGameVendorRx)) {
+                    $src = if (Test-RxInv $gRoot 'dodi') { "DODI" }
+                           elseif (Test-RxInv $gRoot 'fitgirl') { "FitGirl" }
+                           elseif (Test-RxInv $gRoot 'epic games') { "Epic" }
+                           elseif (Test-RxInv $gRoot 'xboxgames') { "Xbox" }
+                           elseif (Test-RxInv $gRoot 'gog') { "GOG" }
+                           elseif (Test-RxInv $gRoot 'steamapps') { "Steam" }
+                           elseif (Test-RxInv $gRoot 'downloads') { "Downloads" }
+                           else { "Detected" }
+                    & $addRoot $gRoot $src 6 ""
+                }
+            } catch {}
+        }
+    }
+    if (Test-Path "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences") {
+        try {
+            $gpProps = Get-ItemProperty "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences" -ErrorAction SilentlyContinue
+            foreach ($p in $gpProps.PSObject.Properties) {
+                $exe = $p.Name
+                if ((Test-RxInv $exe '^[A-Za-z]:\\.*\.exe$') -and !(Test-RxInv $exe $nonGameVendorRx) -and !(Test-IsExcludedScanPath $exe) -and [System.IO.File]::Exists($exe)) {
+                    $gRoot = Step-UpToGameRoot ([System.IO.Path]::GetDirectoryName($exe))
+                    if ($gRoot -and !(Test-RxInv $gRoot $nonGameVendorRx)) { & $addRoot $gRoot "Detected" 6 "" }
+                }
+            }
+        } catch {}
+    }
+
+    # 9) DESKTOP & START MENU SHORTCUTS (.lnk — catches DODI, FitGirl, GOG, cracked installers!)
     try {
         $sh = New-Object -ComObject WScript.Shell
-        foreach ($desk in @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("CommonDesktopDirectory"))) {
-            if (!$desk -or !(Test-Path $desk)) { continue }
-            foreach ($lnk in (Get-ChildItem $desk -Filter "*.lnk" -File -ErrorAction SilentlyContinue | Select-Object -First 40)) {
+        $userDesk   = Normalize-GameDirPath ([Environment]::GetFolderPath("Desktop"))
+        $commonDesk = Normalize-GameDirPath ([Environment]::GetFolderPath("CommonDesktopDirectory"))
+        $lnkDirs = @(
+            $userDesk,
+            $commonDesk,
+            [Environment]::GetFolderPath("Programs"),
+            [Environment]::GetFolderPath("CommonPrograms")
+        ) | Where-Object { $_ -and [System.IO.Directory]::Exists($_) } | Select-Object -Unique
+        foreach ($ld in $lnkDirs) {
+            foreach ($lnk in (Get-ChildItem -LiteralPath $ld -Recurse -Depth 2 -Filter "*.lnk" -File -ErrorAction SilentlyContinue)) {
                 try {
+                    if (Test-RxInv $lnk.Name '(unins|remove|kald|readme|website|url|help|manual|support)') { continue }
                     $tgt = $sh.CreateShortcut($lnk.FullName).TargetPath
-                    if (!$tgt -or ($tgt -notmatch '(?i)\.exe$') -or !(Test-Path $tgt -PathType Leaf)) { continue }
-                    if ($tgt -match '(?i)^[A-Z]:\\(Windows|ProgramData|Users\\[^\\]+\\AppData)\\' -or
-                        $tgt -match '(?i)\\(yedek|belgeler)(\\|$)') { continue }
-                    $dir = Split-Path $tgt -Parent
-                    # Step up past Binaries\Win64 or bin\x64 to scan the game folder once
-                    for ($u = 0; $u -lt 3; $u++) {
-                        $leaf = Split-Path $dir -Leaf
-                        if ($leaf -match "(?i)^(bin|bin64|x64|win64|win_x64|binaries|engine|shipping)$") {
-                            $par = Split-Path $dir -Parent
-                            if ($par) { $dir = $par } else { break }
-                        } else { break }
-                    }
-                    if ($dir -and (Test-Path $dir -PathType Container) -and !($dirs -contains $dir)) {
-                        $dirs.Add($dir)
+                    if (!$tgt -or !(Test-RxInv $tgt '\.exe$') -or ![System.IO.File]::Exists($tgt)) { continue }
+                    if ((Test-RxInv $tgt $nonGameVendorRx) -or (Test-IsExcludedScanPath $tgt)) { continue }
+                    if (Test-RxInv ([System.IO.Path]::GetFileName($tgt)) '(unins|setup|redist|crash|updater)') { continue }
+                    $gRoot = Step-UpToGameRoot ([System.IO.Path]::GetDirectoryName($tgt))
+                    if (!$gRoot -or ($gRoot -eq $userDesk) -or ($gRoot -eq $commonDesk)) { continue }
+                    if (!(Test-RxInv $gRoot $nonGameVendorRx)) {
+                        $src = if (Test-RxInv $gRoot 'dodi') { "DODI" }
+                               elseif (Test-RxInv $gRoot 'fitgirl') { "FitGirl" }
+                               elseif (Test-RxInv $gRoot 'epic games') { "Epic" }
+                               elseif (Test-RxInv $gRoot 'xboxgames') { "Xbox" }
+                               elseif (Test-RxInv $gRoot 'gog') { "GOG" }
+                               elseif (Test-RxInv $gRoot 'downloads') { "Downloads" }
+                               else { "Shortcut" }
+                        & $addRoot $gRoot $src 6 ""
                     }
                 } catch {}
             }
         }
     } catch {}
-    return $dirs
+
+    return [pscustomobject]@{ Roots = $entries; Meta = $metaByPath }
+}
+
+function Get-KnownGameLibraryRoots() {
+    $ctx = Get-GameDiscoveryContext
+    $roots = [System.Collections.Generic.List[string]]::new()
+    foreach ($e in $ctx.Roots) { $roots.Add($e.Path) }
+    return $roots
 }
 
 function Find-OfficialFsr402InSteamAndUserDirs() {
-    $scanDirs = Get-KnownGameLibraryRoots
-    foreach ($dir in $scanDirs) {
-        $hits = Get-ChildItem $dir -Recurse -Depth 4 -File -ErrorAction SilentlyContinue |
-            Where-Object { ($_.Length -gt 15MB) -and ($_.Name -match "(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$") }
+    $ctx = Get-GameDiscoveryContext
+    foreach ($e in $ctx.Roots) {
+        $hits = Find-FsrDllsSafe $e.Path $e.Depth '(?i)^(amd_fidelityfx_framegeneration_dx12(\.dll\.old|_orig\.dll|\.dll)|fsr402_core\.dll)$' $true
         foreach ($h in $hits) {
-            if (Test-OfficialFsr402Dll $h.FullName) { return $h.FullName }
+            if (Test-OfficialFsr402Dll $h) { return $h }
         }
     }
     return Find-OfficialFsr402InUserDownloads
 }
 
-function Get-InstalledFsrGames() {
-    $found = [System.Collections.Generic.List[object]]::new()
-    $seenDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $roots = [System.Collections.Generic.List[string]]::new()
-    foreach ($r in (Get-KnownGameLibraryRoots)) { if (!($roots -contains $r)) { $roots.Add($r) } }
-    foreach ($d in (Get-DesktopGameShortcutRoots)) { if (!($roots -contains $d)) { $roots.Add($d) } }
-    foreach ($r in $roots) {
-        $hits = Get-ChildItem $r -Recurse -Depth 4 -File -Filter "amd_fidelityfx*.dll" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match "(?i)^amd_fidelityfx_(framegeneration_|loader_)?dx12\.dll$" }
-        foreach ($h in $hits) {
-            $dir = $h.DirectoryName
-            if (!$seenDirs.Add($dir)) { continue }
-            $gameName = Split-Path $dir -Leaf
-            # Walk up past bin\x64 or Binaries\Win64 to show readable game folder name
-            $p = $dir
-            for ($up = 0; $up -lt 4; $up++) {
-                $leaf = Split-Path $p -Leaf
-                if ($leaf -match "(?i)^(bin|bin64|x64|win64|win_x64|binaries|engine|shipping)$") {
-                    $p = Split-Path $p -Parent
-                    if ($p) { $gameName = Split-Path $p -Leaf }
-                } else { break }
+function Test-HasRealGameExeInDir([string]$Dir) {
+    if (!$Dir -or ![System.IO.Directory]::Exists($Dir)) { return $false }
+    try {
+        foreach ($f in [System.IO.Directory]::EnumerateFiles($Dir, "*.exe", [System.IO.SearchOption]::TopDirectoryOnly)) {
+            $fn = [System.IO.Path]::GetFileName($f)
+            if (!(Test-RxInv $fn '(unins|setup|prereq|redist|vcredist|dxsetup|crashreport|crashpad|updater|7z|rar|installer)')) {
+                return $true
             }
+        }
+    } catch {}
+    return $false
+}
+
+function Test-HasRealGameExeNear([string]$DllDir) {
+    $probe = $DllDir
+    for ($i = 0; $i -lt 4 -and $probe; $i++) {
+        if ($probe -match '^[A-Za-z]:\\?$') { break }
+        $leaf = [System.IO.Path]::GetFileName($probe)
+        if ($i -gt 0 -and (Test-RxInv $leaf $script:LibStopPattern)) { break }
+        if (Test-HasRealGameExeInDir $probe) { return $true }
+        $probe = [System.IO.Path]::GetDirectoryName($probe)
+    }
+    return $false
+}
+
+function Get-InstalledFsrGames() {
+    $rawFound = [System.Collections.Generic.List[object]]::new()
+    $seenDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $ctx = Get-GameDiscoveryContext
+    $normScriptDir = Normalize-GameDirPath $ScriptDir
+    $normCacheDir  = Normalize-GameDirPath $LocalCache
+    $userDesk      = Normalize-GameDirPath ([Environment]::GetFolderPath("Desktop"))
+    $commonDesk    = Normalize-GameDirPath ([Environment]::GetFolderPath("CommonDesktopDirectory"))
+
+    foreach ($r in $ctx.Roots) {
+        $hits = Find-FsrDllsSafe $r.Path $r.Depth '^amd_fidelityfx_(framegeneration_|loader_)?dx12\.dll$' $true
+        foreach ($h in $hits) {
+            $dir = Normalize-GameDirPath ([System.IO.Path]::GetDirectoryName($h))
+            if (!$dir -or !$seenDirs.Add($dir)) { continue }
+            if (Test-IsExcludedScanPath $dir) { continue }
+            if (($dir -eq $userDesk) -or ($dir -eq $commonDesk)) { continue }
+            if ($normScriptDir -and ($dir -eq $normScriptDir -or $dir.StartsWith("$normScriptDir\", [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+            if ($normCacheDir -and ($dir -eq $normCacheDir -or $dir.StartsWith("$normCacheDir\", [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+            $hasLocalExe = Test-HasRealGameExeInDir $dir
+            # Never list NoExcuse's own extracted release/repo folders (only skip if NO real game .exe sits alongside)!
+            if (!$hasLocalExe -and (
+                [System.IO.File]::Exists((Join-Path $dir "install_game.ps1")) -or
+                [System.IO.File]::Exists((Join-Path $dir "setup_shaders.ps1")) -or
+                [System.IO.File]::Exists((Join-Path $dir "setup_shaders.bat")) -or
+                [System.IO.File]::Exists((Join-Path $dir "build.ps1")))) { continue }
+            if (!$hasLocalExe -and !(Test-HasRealGameExeNear $dir)) { continue }
+
+            # Resolve cleanest game display name & source tag
+            $gameName = ""
+            $gameSrc  = $r.Source
+            $bestMatchLen = 0
+            foreach ($mk in $ctx.Meta.Keys) {
+                if (($dir -eq $mk) -or $dir.StartsWith("$mk\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $m = $ctx.Meta[$mk]
+                    if ($mk.Length -gt $bestMatchLen) {
+                        $bestMatchLen = $mk.Length
+                        if ($m.Name) { $gameName = $m.Name }
+                        if ($m.Source) { $gameSrc = $m.Source }
+                    }
+                }
+            }
+            if (!$gameName -and ($gameSrc -eq "Xbox" -or (Test-RxInv $dir '\\Content(\\|$)'))) {
+                $xbName = Get-XboxDisplayNameFromContent $dir
+                if ($xbName) { $gameName = $xbName; $gameSrc = "Xbox" }
+            }
+            if (!$gameName) {
+                $cleanRoot = Step-UpToGameRoot $dir
+                $gameName = [System.IO.Path]::GetFileName($cleanRoot)
+                if (!$gameName) { $gameName = [System.IO.Path]::GetFileName($dir) }
+            }
+            # Refine source tag from path if still generic
+            if ($gameSrc -in @("Detected", "Shortcut", "Installed", "Custom")) {
+                if (Test-RxInv $dir 'dodi') { $gameSrc = "DODI" }
+                elseif (Test-RxInv $dir 'fitgirl') { $gameSrc = "FitGirl" }
+                elseif (Test-RxInv $dir 'epic games') { $gameSrc = "Epic" }
+                elseif (Test-RxInv $dir 'xboxgames') { $gameSrc = "Xbox" }
+                elseif (Test-RxInv $dir 'gog') { $gameSrc = "GOG" }
+                elseif (Test-RxInv $dir 'steamapps') { $gameSrc = "Steam" }
+                elseif (Test-RxInv $dir 'downloads') { $gameSrc = "Downloads" }
+            }
+
             $isInstalled = (Test-IsOurWrapper (Join-Path $dir "amd_fidelityfx_framegeneration_dx12.dll")) -or
-                           (Test-IsOurWrapper (Join-Path $dir "amd_fidelityfx_dx12.dll"))
-            $found.Add([pscustomobject]@{ Name = $gameName; Dir = $dir; Installed = $isInstalled })
+                           (Test-IsOurWrapper (Join-Path $dir "amd_fidelityfx_dx12.dll")) -or
+                           (Test-IsOurWrapper (Join-Path $dir "version.dll")) -or
+                           (Test-IsOurWrapper (Join-Path $dir "dxgi.dll")) -or
+                           (Test-IsOurWrapper (Join-Path $dir "d3d12.dll"))
+            $rawFound.Add([pscustomobject]@{ Name = $gameName; Source = $gameSrc; Dir = $dir; Installed = $isInstalled; HasLocalExe = $hasLocalExe })
         }
     }
-    return $found
+    # Drop nested staging/plugin subfolders (e.g. bin64\OptiScaler) when parent folder already matched with a real game EXE
+    $found = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $rawFound) {
+        if (!$item.HasLocalExe) {
+            $par = Normalize-GameDirPath ([System.IO.Path]::GetDirectoryName($item.Dir))
+            if ($par -and $seenDirs.Contains($par)) { continue }
+        }
+        $found.Add([pscustomobject]@{ Name = $item.Name; Source = $item.Source; Dir = $item.Dir; Installed = $item.Installed })
+    }
+    return @($found | Sort-Object -Property @{ Expression = { $_.Installed }; Descending = $true }, @{ Expression = { $_.Name }; Ascending = $true })
 }
 
 function Prompt-OfficialFsr402Dll() {
@@ -454,25 +1010,22 @@ function Prompt-OfficialFsr402Dll() {
     }
 }
 
-# Helper: locate actual FSR DLL directory (searches down up to 5 levels, or 2 parent levels if a launcher EXE was picked)
+# Helper: locate actual FSR DLL directory (pruned search up to depth 7, skipping backup/tools/redmod, or 2 parent levels if a launcher EXE was picked)
 function Find-TargetDir([string]$Root) {
     $patterns = @("amd_fidelityfx_framegeneration_dx12.dll", "amd_fidelityfx_dx12.dll", "amd_fidelityfx_loader_dx12.dll", "ffx_fsr3_x64.dll")
     foreach ($p in $patterns) {
-        if (Test-Path (Join-Path $Root $p)) { return $Root }
+        if ([System.IO.File]::Exists((Join-Path $Root $p))) { return $Root }
     }
-    $hits = Get-ChildItem $Root -Recurse -Depth 5 -File -ErrorAction SilentlyContinue |
-        Where-Object { $patterns -contains $_.Name.ToLower() } |
-        Select-Object -First 1
-    if ($hits) { return $hits.DirectoryName }
+    $rx = '^(amd_fidelityfx_(framegeneration_|loader_)?dx12\.dll|ffx_fsr3_x64\.dll)$'
+    $hits = @(Find-FsrDllsSafe $Root 7 $rx $true)
+    if ($hits.Count -gt 0) { return ([System.IO.Path]::GetDirectoryName([string]$hits[0])) }
     # If user picked an EXE inside e.g. Binaries\Win64 or bin\, walk up 1-2 levels to find sibling FSR DLLs
     $probe = $Root
     for ($up = 0; $up -lt 2; $up++) {
-        $probe = Split-Path $probe -Parent
+        $probe = [System.IO.Path]::GetDirectoryName($probe)
         if (!$probe -or $probe.Length -le 4) { break }
-        $upHit = Get-ChildItem $probe -Recurse -Depth 5 -File -ErrorAction SilentlyContinue |
-            Where-Object { $patterns -contains $_.Name.ToLower() } |
-            Select-Object -First 1
-        if ($upHit) { return $upHit.DirectoryName }
+        $upHits = @(Find-FsrDllsSafe $probe 7 $rx $true)
+        if ($upHits.Count -gt 0) { return ([System.IO.Path]::GetDirectoryName([string]$upHits[0])) }
     }
     return $Root
 }
@@ -606,7 +1159,8 @@ if ($PreGameDir) {
         for ($gi = 0; $gi -lt $detectedGames.Count; $gi++) {
             $g = $detectedGames[$gi]
             $tag = if ($g.Installed) { if ($Uninstall) { "[INSTALLED]" } else { "[INSTALLED - UPDATE]" } } else { "[READY]" }
-            Write-Host ("  [{0}] {1}  {2}" -f ($gi + 1), $g.Name, $tag) -ForegroundColor White
+            $srcTag = if ($g.Source) { " [$($g.Source)]" } else { "" }
+            Write-Host ("  [{0}] {1}{2}  {3}" -f ($gi + 1), $g.Name, $srcTag, $tag) -ForegroundColor White
             Write-Host ("      {0}" -f $g.Dir) -ForegroundColor DarkGray
         }
         Write-Host "  [E] Browse for another game (Select the game's .EXE file)" -ForegroundColor Cyan
@@ -652,14 +1206,14 @@ if ($PreGameDir) {
     }
 }
 $GameDir = $GameDir.Trim('"').Trim()
-if ($GameDir -and (Test-Path $GameDir -PathType Leaf)) {
+if ($GameDir -and (Test-Path -LiteralPath $GameDir -PathType Leaf)) {
     $GameDir = Split-Path $GameDir -Parent
 }
-if (!$GameDir -or !(Test-Path $GameDir -PathType Container)) {
+if (!$GameDir -or !(Test-Path -LiteralPath $GameDir -PathType Container)) {
     Write-Host "[CANCELLED] No valid game folder selected: $GameDir" -ForegroundColor Red
     exit 1
 }
-$GameDir = (Resolve-Path $GameDir).Path
+$GameDir = (Resolve-Path -LiteralPath $GameDir).Path
 
 $TargetDir = Find-TargetDir $GameDir
 if ($TargetDir -ne $GameDir) {
@@ -669,9 +1223,11 @@ if ($TargetDir -ne $GameDir) {
 # Self-elevate via UAC automatically if target game folder (e.g. C:\Program Files (x86)\...) requires Admin rights!
 if (!(Test-DirWritable $TargetDir)) {
     Write-Host "[PERMISSION] '$TargetDir' requires Administrator rights — requesting Windows UAC elevation..." -ForegroundColor Yellow
-    $elevArgs = @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-GameDir", "`"$TargetDir`"")
-    if ($Fsr402Dll) { $elevArgs += @("-Fsr402Dll", "`"$Fsr402Dll`"") }
+    $safeTarget = $TargetDir.TrimEnd('\')
+    $elevArgs = @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-GameDir", "`"$safeTarget`"")
+    if ($Fsr402Dll) { $elevArgs += @("-Fsr402Dll", "`"$($Fsr402Dll.TrimEnd('\'))`"") }
     if ($Uninstall) { $elevArgs += "-Uninstall" }
+    if ($NoGui) { $elevArgs += "-NoGui" }
     try {
         $p = Start-Process powershell -Verb RunAs -ArgumentList $elevArgs -Wait -PassThru
         exit $p.ExitCode
@@ -681,21 +1237,155 @@ if (!(Test-DirWritable $TargetDir)) {
     }
 }
 
+function Move-FileSafe([string]$Src, [string]$Dst) {
+    if ([System.IO.File]::Exists($Dst)) { [System.IO.File]::Delete($Dst) }
+    [System.IO.File]::Move($Src, $Dst)
+}
+
+function Copy-FileSafe([string]$Src, [string]$Dst) {
+    [System.IO.File]::Copy($Src, $Dst, $true)
+}
+
+function Remove-FileSafe([string]$Path) {
+    if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Delete($Path) }
+}
+
+function Get-PeImportedDllNames([string]$PePath) {
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (!$PePath -or ![System.IO.File]::Exists($PePath)) { return $names }
+    try {
+        $fs = [System.IO.File]::Open($PePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            if ($fs.Length -lt 256) { return $names }
+            if ($br.ReadUInt16() -ne 0x5A4D) { return $names } # MZ
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()
+            if ($peOff -lt 0 -or $peOff + 264 -gt $fs.Length) { return $names }
+            $fs.Position = $peOff
+            if ($br.ReadUInt32() -ne 0x00004550) { return $names } # PE\0\0
+            $null = $br.ReadUInt16() # Machine
+            $numSec = $br.ReadUInt16()
+            $fs.Position += 12
+            $optSize = $br.ReadUInt16()
+            $null = $br.ReadUInt16() # Characteristics
+            $optStart = $fs.Position
+            $magic = $br.ReadUInt16()
+            if ($magic -ne 0x20B) { return $names } # PE32+ (x64)
+            $fs.Position = $optStart + 112 + (1 * 8) # DataDirectory[1] = IMPORT
+            $impRva = $br.ReadUInt32(); $impSz = $br.ReadUInt32()
+            $fs.Position = $optStart + 112 + (13 * 8) # DataDirectory[13] = DELAY_IMPORT
+            $dlyRva = $br.ReadUInt32(); $dlySz = $br.ReadUInt32()
+
+            $secStart = $optStart + $optSize
+            $secs = New-Object System.Collections.Generic.List[object]
+            for ($i = 0; $i -lt $numSec; $i++) {
+                $fs.Position = $secStart + ($i * 40) + 8
+                $vSize = $br.ReadUInt32()
+                $vAddr = $br.ReadUInt32()
+                $rSize = $br.ReadUInt32()
+                $rPtr  = $br.ReadUInt32()
+                $secs.Add([pscustomobject]@{ VA = $vAddr; VS = [Math]::Max($vSize, $rSize); Raw = $rPtr; RS = $rSize })
+            }
+            $rvaToOff = {
+                param([uint32]$rva)
+                foreach ($s in $secs) {
+                    if ($rva -ge $s.VA -and $rva -lt ($s.VA + $s.VS)) {
+                        $off = [int64]$s.Raw + ([int64]$rva - [int64]$s.VA)
+                        if ($off -ge 0 -and $off -lt $fs.Length) { return $off }
+                    }
+                }
+                return -1
+            }
+            $readCString = {
+                param([int64]$off)
+                if ($off -lt 0 -or $off -ge $fs.Length) { return "" }
+                $fs.Position = $off
+                $sb = New-Object System.Text.StringBuilder
+                for ($k = 0; $k -lt 260 -and $fs.Position -lt $fs.Length; $k++) {
+                    $b = $br.ReadByte()
+                    if ($b -eq 0) { break }
+                    [void]$sb.Append([char]$b)
+                }
+                return $sb.ToString()
+            }
+
+            if ($impRva -gt 0 -and $impSz -ge 20) {
+                $off = & $rvaToOff $impRva
+                for ($idx = 0; $off -ge 0 -and $idx -lt 512; $idx++) {
+                    $dOff = $off + ($idx * 20)
+                    if ($dOff + 20 -gt $fs.Length) { break }
+                    $fs.Position = $dOff + 12
+                    $nameRva = $br.ReadUInt32()
+                    if ($nameRva -eq 0) { break }
+                    $dllName = & $readCString (& $rvaToOff $nameRva)
+                    if ($dllName) { [void]$names.Add($dllName.ToLowerInvariant()) }
+                }
+            }
+            if ($dlyRva -gt 0 -and $dlySz -ge 32) {
+                $off = & $rvaToOff $dlyRva
+                for ($idx = 0; $off -ge 0 -and $idx -lt 256; $idx++) {
+                    $dOff = $off + ($idx * 32)
+                    if ($dOff + 32 -gt $fs.Length) { break }
+                    $fs.Position = $dOff
+                    $attrs = $br.ReadUInt32()
+                    $nameRva = $br.ReadUInt32()
+                    if ($nameRva -eq 0) { break }
+                    if (($attrs -band 1) -ne 0) {
+                        $dllName = & $readCString (& $rvaToOff $nameRva)
+                        if ($dllName) { [void]$names.Add($dllName.ToLowerInvariant()) }
+                    }
+                }
+            }
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {}
+    return $names
+}
+
+function Find-GameMainExe([string]$Dir) {
+    $exes = Get-ChildItem -LiteralPath $Dir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch "(?i)(crashreport|unins|setup|prereq|redist|launcher|updater|eac|battleye|helper|cef)" } |
+        Sort-Object Length -Descending
+    if ($exes -and $exes.Count -gt 0) { return $exes[0].FullName }
+    $anyExe = Get-ChildItem -LiteralPath $Dir -Filter "*.exe" -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+    if ($anyExe) { return $anyExe.FullName }
+    return ""
+}
+
 if ($Uninstall) {
     Write-Host "Uninstalling from: $TargetDir" -ForegroundColor Yellow
-    foreach ($name in @("amd_fidelityfx_framegeneration_dx12.dll", "amd_fidelityfx_dx12.dll")) {
+    foreach ($name in @("version.dll", "dxgi.dll", "d3d12.dll", "amd_fidelityfx_framegeneration_dx12.dll", "amd_fidelityfx_dx12.dll")) {
         $cur = Join-Path $TargetDir $name
         $bak = "$cur.old"
         $orig = Join-Path $TargetDir ($name -replace '\.dll$', '_orig.dll')
-        if (Test-Path $bak) {
-            Move-Item $bak $cur -Force
-            Write-Host "  [RESTORED] $name <- $name.old" -ForegroundColor Green
-        } elseif (Test-Path $orig) {
-            Move-Item $orig $cur -Force
-            Write-Host "  [RESTORED] $name <- $([IO.Path]::GetFileName($orig))" -ForegroundColor Green
-        } elseif ((Test-Path $cur) -and (Test-IsOurWrapper $cur)) {
-            Remove-Item $cur -Force
-            Write-Host "  [REMOVED] $name (NoExcuse proxy)" -ForegroundColor Green
+        if ([System.IO.File]::Exists($cur) -and ((Test-IsOurWrapper $cur) -or [System.IO.File]::Exists($orig))) {
+            if ([System.IO.File]::Exists($orig)) {
+                Move-FileSafe $orig $cur
+                Write-Host "  [RESTORED] $name <- $([IO.Path]::GetFileName($orig))" -ForegroundColor Green
+            } elseif ([System.IO.File]::Exists($bak)) {
+                Move-FileSafe $bak $cur
+                Write-Host "  [RESTORED] $name <- $name.old" -ForegroundColor Green
+            } else {
+                Remove-FileSafe $cur
+                Write-Host "  [REMOVED] $name (NoExcuse proxy)" -ForegroundColor Green
+            }
+        } elseif ($name -like "amd_fidelityfx*") {
+            if ([System.IO.File]::Exists($bak)) {
+                Move-FileSafe $bak $cur
+                Write-Host "  [RESTORED] $name <- $name.old" -ForegroundColor Green
+            } elseif ([System.IO.File]::Exists($orig)) {
+                Move-FileSafe $orig $cur
+                Write-Host "  [RESTORED] $name <- $([IO.Path]::GetFileName($orig))" -ForegroundColor Green
+            }
+        }
+    }
+    foreach ($oldBin in @("rdna2_shaders.bin", "rdna2_int8_shaders.bin", "rdna2_int8_static_shaders.bin", "rdna3_island.bin")) {
+        $bp = Join-Path $TargetDir $oldBin
+        if ([System.IO.File]::Exists($bp)) {
+            Remove-FileSafe $bp
+            Write-Host "  [REMOVED] $oldBin (stale local shader pack)" -ForegroundColor Gray
         }
     }
     Write-Host "Uninstall complete!" -ForegroundColor Green
@@ -706,8 +1396,8 @@ if ($Uninstall) {
 foreach ($oldBin in @("rdna2_shaders.bin", "rdna2_int8_shaders.bin", "rdna2_int8_static_shaders.bin", "rdna3_island.bin")) {
     $localBin = Join-Path $TargetDir $oldBin
     $cacheBin = Join-Path $LocalCache $oldBin
-    if ((Test-Path $localBin) -and (Test-Path $cacheBin)) {
-        Copy-Item $cacheBin $localBin -Force
+    if ([System.IO.File]::Exists($localBin) -and [System.IO.File]::Exists($cacheBin)) {
+        Copy-FileSafe $cacheBin $localBin
         Write-Host "  [UPDATED] Upgraded in-folder $oldBin -> $ShaderPackVer" -ForegroundColor Green
     }
 }
@@ -718,7 +1408,7 @@ $loaderDll = Join-Path $TargetDir "amd_fidelityfx_loader_dx12.dll"
 $legacyDll = Join-Path $TargetDir "ffx_fsr3_x64.dll"
 
 $installedTarget = ""
-if (Test-Path $fgDll) {
+if ([System.IO.File]::Exists($fgDll) -and !((Test-IsOurWrapper $fgDll) -and [System.IO.File]::Exists($monoDll) -and ![System.IO.File]::Exists("$fgDll.old"))) {
     $isUpgrade = Test-IsOurWrapper $fgDll
     $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($fgDll)
     if ($isUpgrade) {
@@ -726,38 +1416,103 @@ if (Test-Path $fgDll) {
     } else {
         Write-Host "[MODE 1: MODULAR FG DLL] Found: amd_fidelityfx_framegeneration_dx12.dll (Version: $($fvi.FileVersion))" -ForegroundColor Cyan
         $bak = "$fgDll.old"
-        if (!(Test-Path $bak)) {
-            Move-Item $fgDll $bak -Force
+        if (![System.IO.File]::Exists($bak)) {
+            Move-FileSafe $fgDll $bak
             Write-Host "  Backed up: amd_fidelityfx_framegeneration_dx12.dll -> .dll.old" -ForegroundColor Gray
         }
     }
-    Copy-Item $ProxyDll $fgDll -Force
+    Copy-FileSafe $ProxyDll $fgDll
     $installedTarget = $fgDll
     if (!$isUpgrade -and $fvi.FileVersion -notlike "4.0.2.*") {
         Write-Host "  Note: Game shipped FSR $($fvi.FileVersion) -> Automatically upgrading to global fsr402_core.dll!" -ForegroundColor Green
     }
-} elseif (Test-Path $monoDll) {
-    $isUpgrade = Test-IsOurWrapper $monoDll
-    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($monoDll)
-    if ($isUpgrade) {
-        Write-Host "[UPDATE: MONOLITHIC DLL] Existing NoExcuse proxy found -> clean in-place update (.dll.old & .ini preserved!)" -ForegroundColor Cyan
-    } else {
-        Write-Host "[MODE 2: MONOLITHIC DLL] Found: amd_fidelityfx_dx12.dll (Version: $($fvi.FileVersion))" -ForegroundColor Cyan
-        $bak = "$monoDll.old"
-        if (!(Test-Path $bak)) {
-            Move-Item $monoDll $bak -Force
-            Write-Host "  Backed up: amd_fidelityfx_dx12.dll -> amd_fidelityfx_dx12.dll.old (Upscaler preserved!)" -ForegroundColor Gray
+} elseif ([System.IO.File]::Exists($monoDll)) {
+    # Auto-migrate legacy monolithic installs back to untouched AMD-signed amd_fidelityfx_dx12.dll!
+    if (Test-IsOurWrapper $monoDll) {
+        $monoBak  = "$monoDll.old"
+        $monoOrig = Join-Path $TargetDir "amd_fidelityfx_dx12_orig.dll"
+        if ([System.IO.File]::Exists($monoBak)) {
+            Move-FileSafe $monoBak $monoDll
+            Write-Host "[MIGRATE] Restored genuine AMD-signed amd_fidelityfx_dx12.dll from .dll.old for Zero-Touch Adrenalin FSR 4 support!" -ForegroundColor Green
+        } elseif ([System.IO.File]::Exists($monoOrig)) {
+            Move-FileSafe $monoOrig $monoDll
+            Write-Host "[MIGRATE] Restored genuine AMD-signed amd_fidelityfx_dx12.dll from _orig.dll for Zero-Touch Adrenalin FSR 4 support!" -ForegroundColor Green
         }
     }
-    Copy-Item $ProxyDll $monoDll -Force
-    $installedTarget = $monoDll
-    Write-Host "  Upscaler -> original amd_fidelityfx_dx12.dll.old | FG + 2x-6x/DFG -> global fsr402_core.dll!" -ForegroundColor Green
-} elseif (Test-Path $loaderDll) {
+
+    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($monoDll)
+    Write-Host "[MODE 2: ZERO-TOUCH MONOLITHIC] Found: amd_fidelityfx_dx12.dll (Version: $($fvi.FileVersion))" -ForegroundColor Cyan
+
+    # Priority order: version.dll -> dxgi.dll -> d3d12.dll (leaves amd_fidelityfx_dx12.dll 100% UNTOUCHED!)
+    $ztCandidates = @("version.dll", "dxgi.dll", "d3d12.dll")
+    $existingZt = ""
+    foreach ($c in $ztCandidates) {
+        $cp = Join-Path $TargetDir $c
+        if ([System.IO.File]::Exists($cp) -and (Test-IsOurWrapper $cp)) { $existingZt = $c; break }
+    }
+
+    $chosenZt = ""
+    $needChain = $false
+    if ($existingZt) {
+        $chosenZt = $existingZt
+        Write-Host "  [UPDATE] Existing Zero-Touch proxy ($chosenZt) found -> clean in-place update (.ini preserved!)" -ForegroundColor Cyan
+    } elseif (!(Test-IsOurWrapper $monoDll)) {
+        $mainExe = Find-GameMainExe $TargetDir
+        $imports = Get-PeImportedDllNames $mainExe
+        if ($mainExe) {
+            Write-Host "  Scanned PE imports of $([IO.Path]::GetFileName($mainExe)) ($($imports.Count) DLLs)" -ForegroundColor Gray
+        }
+        # Pass 1: First imported candidate with NO conflicting third-party DLL in folder
+        foreach ($c in $ztCandidates) {
+            $cp = Join-Path $TargetDir $c
+            if (($imports -contains $c) -and ![System.IO.File]::Exists($cp)) {
+                $chosenZt = $c
+                break
+            }
+        }
+        # Pass 2: All imported candidates have third-party DLLs -> chain-load first imported one via *_orig.dll
+        if (!$chosenZt) {
+            foreach ($c in $ztCandidates) {
+                if ($imports -contains $c) {
+                    $chosenZt = $c
+                    $needChain = $true
+                    break
+                }
+            }
+        }
+    }
+
+    if ($chosenZt) {
+        $ztDst = Join-Path $TargetDir $chosenZt
+        if ($needChain -and [System.IO.File]::Exists($ztDst) -and !(Test-IsOurWrapper $ztDst)) {
+            $chainDst = Join-Path $TargetDir ($chosenZt -replace '\.dll$', '_orig.dll')
+            if (![System.IO.File]::Exists($chainDst)) {
+                Move-FileSafe $ztDst $chainDst
+                Write-Host "  [CHAIN-LOAD] Preserved existing $chosenZt -> $([IO.Path]::GetFileName($chainDst))" -ForegroundColor Yellow
+            }
+        }
+        Copy-FileSafe $ProxyDll $ztDst
+        $installedTarget = $ztDst
+        Write-Host "  Zero-Touch Proxy : $chosenZt (amd_fidelityfx_dx12.dll left 100% UNTOUCHED -> Adrenalin FSR 4 Upscaler preserved!)" -ForegroundColor Green
+        Write-Host "  FG + 2x-6x/DFG   : Routed automatically to global fsr402_core.dll on FG games (0 MB overhead on Upscaler-only games!)" -ForegroundColor Green
+    } else {
+        Write-Host "  [FALLBACK] Game .EXE did not import version.dll / dxgi.dll / d3d12.dll -> using legacy monolithic amd_fidelityfx_dx12.dll mode." -ForegroundColor Yellow
+        if (!(Test-IsOurWrapper $monoDll)) {
+            $bak = "$monoDll.old"
+            if (![System.IO.File]::Exists($bak)) {
+                Move-FileSafe $monoDll $bak
+                Write-Host "  Backed up: amd_fidelityfx_dx12.dll -> amd_fidelityfx_dx12.dll.old" -ForegroundColor Gray
+            }
+        }
+        Copy-FileSafe $ProxyDll $monoDll
+        $installedTarget = $monoDll
+    }
+} elseif ([System.IO.File]::Exists($loaderDll)) {
     Write-Host "[MODE 3: FFX LOADER] Found: amd_fidelityfx_loader_dx12.dll (no separate FG DLL)" -ForegroundColor Cyan
-    Copy-Item $ProxyDll $fgDll -Force
+    Copy-FileSafe $ProxyDll $fgDll
     $installedTarget = $fgDll
     Write-Host "  Added: amd_fidelityfx_framegeneration_dx12.dll (auto-loaded by FFX Loader!)" -ForegroundColor Green
-} elseif (Test-Path $legacyDll) {
+} elseif ([System.IO.File]::Exists($legacyDll)) {
     Write-Host ""
     Write-Host "[WARNING] This game uses legacy FFX SDK 1.0 (ffx_fsr3_x64.dll) without FFX API (ffxCreateContext)!" -ForegroundColor Yellow
     Write-Host "  Direct DLL replacement does not work on legacy SDK 1.0 titles. Use OptiScaler to bridge to FFX API," -ForegroundColor Yellow
@@ -771,10 +1526,10 @@ if (Test-Path $fgDll) {
 
 # Copy default rdna3_mlfg.ini if not already present
 $iniSrc = Join-Path $ScriptDir "rdna3_mlfg.ini"
-if (!(Test-Path $iniSrc)) { $iniSrc = Join-Path $ScriptDir "..\config\rdna3_mlfg.ini" }
+if (![System.IO.File]::Exists($iniSrc)) { $iniSrc = Join-Path $ScriptDir "..\config\rdna3_mlfg.ini" }
 $iniDst = Join-Path $TargetDir "rdna3_mlfg.ini"
-if ((Test-Path $iniSrc) -and !(Test-Path $iniDst)) {
-    Copy-Item $iniSrc $iniDst -Force
+if ([System.IO.File]::Exists($iniSrc) -and ![System.IO.File]::Exists($iniDst)) {
+    Copy-FileSafe $iniSrc $iniDst
     Write-Host "  Added: rdna3_mlfg.ini (press Home in-game for DFG / 2x-6x / VRR menu)" -ForegroundColor Gray
 }
 

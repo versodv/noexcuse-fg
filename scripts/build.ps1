@@ -182,7 +182,7 @@ Invoke-Checked $Gxx @(
     (Join-Path $RepoRoot "src\wrapper.cpp"),
     (Join-Path $RepoRoot "src\exports.def"),
     $ResObj,
-    "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-ladvapi32",
+    "-luser32", "-lgdi32", "-ladvapi32",
     "-static", "-static-libgcc", "-static-libstdc++",
     "-o", $OutDll
 )
@@ -201,6 +201,9 @@ if ($Objdump) {
             $dl = $d.ToLowerInvariant()
             if (($allowedDlls -notcontains $dl) -and ($dl -notlike "api-ms-win-crt-*")) {
                 throw "Non-system runtime DLL dependency detected in $($bin.Name): $d (must be statically linked!)"
+            }
+            if ($bin.FullName -eq $OutDll -and ($dl -eq "version.dll" -or $dl -eq "dxgi.dll" -or $dl -eq "d3d12.dll")) {
+                throw "Circular proxy dependency detected in $($bin.Name): $d (must be loaded dynamically from System32!)"
             }
         }
     }
@@ -232,7 +235,7 @@ if ($RunTests) {
         "-I", $GenDir,
         "-I", (Join-Path $RepoRoot "third_party\ffx_sdk"),
         (Join-Path $RepoRoot "tests\test_mfg_swapchain.cpp"),
-        "-ld3d12", "-ldxgi", "-luser32", "-lgdi32", "-ladvapi32",
+        "-luser32", "-lgdi32", "-ladvapi32", "-ld3d12", "-ldxgi",
         "-static", "-static-libgcc", "-static-libstdc++",
         "-o", $TestExe
     )
